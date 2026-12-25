@@ -1,5 +1,7 @@
 # 声澜 Studio
 
+> 官网：https://studio.yunshuhulian.cn/
+
 > 本地优先的 Windows 原生 AI 音频工作站（DAW）：多轨编曲、现场混音、Warp 保音高拉伸、VST3 插件宿主、AI 分轨 / 作曲，以及一键 DJ Remix。
 
 声澜 Studio 使用 **C++17 + JUCE** 编写，不依赖云端服务，音频处理、AI 推理与工程文件全部在本机完成。目标是对标 Ableton Live 的“编曲 + 现场”双工作流，同时用本地小模型和规则引擎把重复、繁琐的混音操作自动化。
