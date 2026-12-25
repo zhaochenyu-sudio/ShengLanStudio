@@ -6,6 +6,7 @@
 #include "ProjectStore.h"
 #include "AlsImporter.h"
 #include "AlsExporter.h"
+#include "TimelineUnits.h"
 #include "Dsp.h"
 #include "AudioEngine.h"
 #include "VstHost.h"
@@ -235,7 +236,7 @@ public:
                     {
                         noteCount += (int)c.notes.size();
                         minStart = juce::jmin(minStart, c.startBeats);
-                        maxEnd = juce::jmax(maxEnd, c.kind == "midi" ? c.startBeats + c.lengthBeats : c.startBeats + c.durationSec);
+                        maxEnd = juce::jmax(maxEnd, c.endBeats(p.bpm));
                         if (c.kind == "midi")
                             for (auto& n : c.notes)
                                 maxEnd = juce::jmax(maxEnd, c.startBeats + n.startBeats + n.durationBeats);
@@ -557,6 +558,285 @@ public:
         }
         catch (const std::exception& e) { lines.add(juce::String("EXCEPTION ") + juce::String::fromUTF8(e.what())); lines.add("RESULT=FAIL"); }
         catch (...) { lines.add("EXCEPTION unknown"); lines.add("RESULT=FAIL"); }
+        logFile.getParentDirectory().createDirectory();
+        logFile.replaceWithText(lines.joinIntoString("\n"));
+        quit();
+        return true;
+    }
+
+    // Live 兼容回归：--debug-live-compat <outDir> <logFile>
+    // 1) 校验拍/小节换算（4/4 第 17 拍=内部 16 拍=第 5 小节第 1 拍）
+    // 2) 构造音频/MIDI 片段（含第 17 拍、非小节线起点、Warp、非 Warp），导出 .als 并核对 Live 原生字段
+    // 3) 再导入导出文件，验证起点/长度/音符绝对位置/Warp 标记往返不偏移
+    bool runDebugLiveCompat(const juce::String& commandLine)
+    {
+        auto args = juce::StringArray::fromTokens(commandLine, " ", "\"");
+        args.removeEmptyStrings();
+        const int idx = args.indexOf("--debug-live-compat");
+        if (idx < 0 || idx + 2 >= args.size()) return false;
+        const juce::File outDir(args[idx + 1].unquoted());
+        const juce::File logFile(args[idx + 2].unquoted());
+        outDir.createDirectory();
+        juce::StringArray lines;
+        bool allPass = true;
+        auto check = [&](const juce::String& name, bool ok, const juce::String& detail)
+        {
+            lines.add(juce::String(ok ? "PASS " : "FAIL ") + name + " | " + detail);
+            allPass = allPass && ok;
+        };
+        auto isNear = [](double a, double b, double eps = 1.0e-4) { return std::abs(a - b) <= eps; };
+        try
+        {
+            // ---------- 1) 单位与拍号换算 ----------
+            const double barLen = sl::barLengthBeats(4, 4);
+            const double beat17Index = sl::beatOrdinal1BasedToIndex(17);
+            check("units.4_4_barLen", isNear(barLen, 4.0), "barLen=" + juce::String(barLen, 3));
+            check("units.beat17_1based_to_index", isNear(beat17Index, 16.0), "第17拍(1起始)=内部拍 " + juce::String(beat17Index, 3));
+            check("units.beat17_is_bar5_beat1",
+                  sl::beatToBar1Based(beat17Index, barLen) == 5 && sl::beatToBeatInBar1Based(beat17Index, barLen) == 1,
+                  "小节=" + juce::String(sl::beatToBar1Based(beat17Index, barLen)) + " 拍=" + juce::String(sl::beatToBeatInBar1Based(beat17Index, barLen)));
+            check("units.beat17_not_bar17", sl::beatToBar1Based(beat17Index, barLen) != 17,
+                  "若误把拍当小节会得到 17；当前=" + juce::String(sl::beatToBar1Based(beat17Index, barLen)));
+            check("units.midi_loopOffset17", isNear(sl::liveMidiLoopOffset(17.0, barLen), 1.0),
+                  "start=17拍 的小节内偏移=" + juce::String(sl::liveMidiLoopOffset(17.0, barLen), 3));
+
+            // ---------- 2) 构造工程 ----------
+            sl::ProjectStore store;
+            sl::Project p;
+            p.id = "p_live_compat";
+            p.name = "LiveCompatibilityRegression";
+            p.bpm = 120.0;
+            p.timeSigNum = 4; p.timeSigDen = 4;
+            p.key = "C minor";
+            p.loopEnabled = true; p.loopStartBeats = 0.0; p.loopEndBeats = 24.0;
+            p.schemaVersion = 3;
+
+            // 2 秒测试音频素材；120BPM 下正好 4 拍
+            juce::AudioBuffer<float> buf(2, 88200);
+            for (int ch = 0; ch < 2; ++ch)
+            {
+                auto* d = buf.getWritePointer(ch);
+                for (int i = 0; i < buf.getNumSamples(); ++i)
+                    d[i] = 0.22f * std::sin(2.0f * 3.14159265f * 220.0f * (float)i / 44100.0f);
+            }
+            sl::Asset asset;
+            const auto aid = store.storeAudioBufferAsAsset(buf, 44100, "live_compat_tone", "import", "others", asset);
+            if (aid.isNotEmpty()) p.assets[aid] = asset;
+
+            sl::Track mt;
+            mt.id = "t_midi"; mt.name = "MIDI 对齐"; mt.kind = "midi"; mt.role = "lead"; mt.volume = 0.75;
+            {
+                sl::Clip c;
+                c.id = "c_midi_beat17"; c.name = "第17拍MIDI"; c.kind = "midi";
+                c.startBeats = sl::beatOrdinal1BasedToIndex(17); // 16.0 → 第5小节第1拍
+                c.lengthBeats = 4.0;
+                c.notes = { { 60, 0.0, 1.0, 96 }, { 64, 0.5, 0.5, 90 }, { 67, 1.5, 1.0, 100 } };
+                mt.clips.push_back(c);
+            }
+            {
+                sl::Clip c;
+                c.id = "c_midi_offbar"; c.name = "非小节线MIDI"; c.kind = "midi";
+                c.startBeats = 17.0; // 4/4 下第5小节第2拍（0起始拍17）
+                c.lengthBeats = 4.0;
+                c.notes = { { 62, 0.25, 0.75, 88 }, { 65, 1.5, 0.5, 92 } };
+                mt.clips.push_back(c);
+            }
+            p.tracks.push_back(mt);
+
+            sl::Track at;
+            at.id = "t_audio"; at.name = "音频对齐"; at.kind = "audio"; at.role = "others"; at.volume = 0.85;
+            {
+                sl::Clip c;
+                c.id = "c_audio_beat17"; c.name = "第17拍音频(非Warp)"; c.kind = "audio"; c.assetId = aid;
+                c.startBeats = sl::beatOrdinal1BasedToIndex(17); // 16.0
+                c.offsetSec = 0.0; c.durationSec = 2.0; c.lengthBeats = 4.0; c.gain = 0.9;
+                c.warpEnabled = false;
+                at.clips.push_back(c);
+            }
+            {
+                sl::Clip c;
+                c.id = "c_audio_warp"; c.name = "非小节线音频(Warp)"; c.kind = "audio"; c.assetId = aid;
+                c.startBeats = 17.25; // 非小节线、非整拍
+                c.offsetSec = 0.0; c.durationSec = 2.0; c.lengthBeats = 4.0; c.gain = 0.9;
+                c.warpEnabled = true; c.warpContentStartBeats = 0.0;
+                c.warpMarkers = { { 0.0, 0.0 }, { 2.0, 0.5 }, { 4.0, 1.0 } };
+                at.clips.push_back(c);
+            }
+            p.tracks.push_back(at);
+
+            // ---------- 3) 导出并核对 Live 原生字段 ----------
+            const auto outAls = outDir.getChildFile("live_compat_roundtrip.als");
+            auto resourceDir = juce::File::getSpecialLocation(juce::File::currentExecutableFile).getParentDirectory().getChildFile("Resources");
+            if (!resourceDir.getChildFile("als_template.xml").existsAsFile())
+                resourceDir = juce::File("D:\\ShengLanNative\\Resources");
+            sl::AlsExportStats est;
+            juce::String expErr;
+            const bool exportOk = sl::exportAlsFile(outAls, p, store, resourceDir, est, &expErr);
+            check("export.ok", exportOk, "err=" + expErr + " size=" + juce::String(outAls.getSize())
+                  + " tracks=" + juce::String(est.tracks) + " midiClips=" + juce::String(est.midiClips)
+                  + " audioClips=" + juce::String(est.audioClips) + " warped=" + juce::String(est.warpedClips));
+
+            juce::String xmlText;
+            if (outAls.existsAsFile())
+            {
+                juce::FileInputStream fis(outAls);
+                juce::GZIPDecompressorInputStream gz(&fis, false, juce::GZIPDecompressorInputStream::gzipFormat);
+                xmlText = gz.readEntireStreamAsString();
+            }
+            auto xml = juce::parseXML(xmlText);
+            check("export.xml_parse", xml != nullptr, "chars=" + juce::String(xmlText.length()));
+            if (xml != nullptr)
+            {
+                std::vector<juce::XmlElement*> midiClips, audioClips;
+                std::function<void(juce::XmlElement*)> walk = [&](juce::XmlElement* e)
+                {
+                    if (e == nullptr) return;
+                    if (e->hasTagName("GroovePool")) return; // 模板里的 Groove 预览片段不属于编排轨道
+                    if (e->hasTagName("MidiClip")) midiClips.push_back(e);
+                    else if (e->hasTagName("AudioClip")) audioClips.push_back(e);
+                    for (auto* ch = e->getFirstChildElement(); ch != nullptr; ch = ch->getNextElement()) walk(ch);
+                };
+                walk(xml.get());
+
+                auto val = [](juce::XmlElement* e, const char* tag) -> double
+                {
+                    auto* c = e != nullptr ? e->getChildByName(tag) : nullptr;
+                    return c != nullptr ? c->getDoubleAttribute("Value") : -9999.0;
+                };
+                auto loopVal = [&](juce::XmlElement* e, const char* tag) -> double
+                {
+                    auto* lp = e != nullptr ? e->getChildByName("Loop") : nullptr;
+                    return val(lp, tag);
+                };
+                auto sortByTime = [](std::vector<juce::XmlElement*>& v)
+                {
+                    std::sort(v.begin(), v.end(), [](juce::XmlElement* a, juce::XmlElement* b)
+                    { return a->getDoubleAttribute("Time") < b->getDoubleAttribute("Time"); });
+                };
+                sortByTime(midiClips); sortByTime(audioClips);
+                check("export.counts", midiClips.size() == 2 && audioClips.size() == 2,
+                      "midi=" + juce::String((int)midiClips.size()) + " audio=" + juce::String((int)audioClips.size()));
+
+                if (midiClips.size() >= 2)
+                {
+                    auto collectNoteTimes = [](juce::XmlElement* clip)
+                    {
+                        std::vector<double> ts;
+                        std::function<void(juce::XmlElement*)> w = [&](juce::XmlElement* e)
+                        {
+                            if (e == nullptr) return;
+                            if (e->hasTagName("MidiNoteEvent")) ts.push_back(e->getDoubleAttribute("Time"));
+                            for (auto* ch = e->getFirstChildElement(); ch != nullptr; ch = ch->getNextElement()) w(ch);
+                        };
+                        w(clip);
+                        std::sort(ts.begin(), ts.end());
+                        return ts;
+                    };
+                    auto* m0 = midiClips[0]; auto* m1 = midiClips[1];
+                    auto n0 = collectNoteTimes(m0);
+                    auto n1 = collectNoteTimes(m1);
+                    const bool okAxis0 = !n0.empty() && isNear(n0[0], 0.0)
+                                         && isNear(m0->getDoubleAttribute("Time"), 16.0) && isNear(val(m0, "CurrentStart"), 16.0)
+                                         && isNear(val(m0, "CurrentEnd"), 20.0) && isNear(loopVal(m0, "LoopStart"), 0.0) && isNear(loopVal(m0, "LoopEnd"), 4.0);
+                    check("export.midi_beat17_axis", okAxis0,
+                          "Time=" + juce::String(m0->getDoubleAttribute("Time"), 3) + " CS=" + juce::String(val(m0, "CurrentStart"), 3)
+                          + " CE=" + juce::String(val(m0, "CurrentEnd"), 3) + " LS=" + juce::String(loopVal(m0, "LoopStart"), 3)
+                          + " LE=" + juce::String(loopVal(m0, "LoopEnd"), 3)
+                          + " note0.Time=" + (n0.empty() ? juce::String("none") : juce::String(n0[0], 3)));
+
+                    const bool okAxis1 = n1.size() >= 2 && isNear(n1[0], 1.25) && isNear(n1[1], 2.5)
+                                         && isNear(m1->getDoubleAttribute("Time"), 17.0) && isNear(loopVal(m1, "LoopStart"), 1.0) && isNear(loopVal(m1, "LoopEnd"), 5.0);
+                    check("export.midi_offbar_barOriginCoords", okAxis1,
+                          "Time=" + juce::String(m1->getDoubleAttribute("Time"), 3) + " LS=" + juce::String(loopVal(m1, "LoopStart"), 3)
+                          + " LE=" + juce::String(loopVal(m1, "LoopEnd"), 3)
+                          + " notes=" + (n1.size() >= 2 ? (juce::String(n1[0], 3) + "," + juce::String(n1[1], 3)) : juce::String("?")));
+                }
+
+                if (audioClips.size() >= 2)
+                {
+                    auto* a0 = audioClips[0]; auto* a1 = audioClips[1];
+                    bool unwarpedFlag = a0->getChildByName("IsWarped") != nullptr && a0->getChildByName("IsWarped")->getBoolAttribute("Value", true) == false;
+                    check("export.audio_beat17_unwarped",
+                          isNear(a0->getDoubleAttribute("Time"), 16.0) && isNear(val(a0, "CurrentStart"), 16.0) && isNear(val(a0, "CurrentEnd"), 20.0)
+                          && unwarpedFlag && isNear(loopVal(a0, "LoopStart"), 0.0) && isNear(loopVal(a0, "LoopEnd"), 2.0)
+                          && isNear(loopVal(a0, "OutMarker"), 2.0) && isNear(loopVal(a0, "HiddenLoopEnd"), 2.0),
+                          "Time=" + juce::String(a0->getDoubleAttribute("Time"), 3) + " CS=" + juce::String(val(a0, "CurrentStart"), 3)
+                          + " CE=" + juce::String(val(a0, "CurrentEnd"), 3) + " Loop=[" + juce::String(loopVal(a0, "LoopStart"), 3)
+                          + "," + juce::String(loopVal(a0, "LoopEnd"), 3) + "] Out=" + juce::String(loopVal(a0, "OutMarker"), 3)
+                          + " HiddenEnd=" + juce::String(loopVal(a0, "HiddenLoopEnd"), 3));
+                    int wmCount = 0;
+                    if (auto* wms = a1->getChildByName("WarpMarkers")) wmCount = wms->getNumChildElements();
+                    check("export.audio_offbar_warped",
+                          isNear(a1->getDoubleAttribute("Time"), 17.25) && isNear(val(a1, "CurrentStart"), 17.25) && isNear(val(a1, "CurrentEnd"), 21.25)
+                          && isNear(loopVal(a1, "LoopStart"), 0.0) && isNear(loopVal(a1, "LoopEnd"), 4.0)
+                          && isNear(loopVal(a1, "OutMarker"), 4.0) && wmCount == 3,
+                          "Time=" + juce::String(a1->getDoubleAttribute("Time"), 3) + " CS=" + juce::String(val(a1, "CurrentStart"), 3)
+                          + " CE=" + juce::String(val(a1, "CurrentEnd"), 3) + " WarpMarkers=" + juce::String(wmCount));
+                }
+            }
+
+            // ---------- 4) 再导入，核对绝对拍位置 ----------
+            sl::Project back;
+            sl::AlsImportStats ist;
+            juce::String impErr;
+            const bool importOk = sl::importAlsFile(outAls, store, back, ist, &impErr);
+            check("import.ok", importOk, "err=" + impErr + " bpm=" + juce::String(back.bpm, 2)
+                  + " ts=" + juce::String(back.timeSigNum) + "/" + juce::String(back.timeSigDen));
+
+            std::vector<const sl::Clip*> midiClips, audioClips;
+            for (auto& t : back.tracks)
+                for (auto& c : t.clips)
+                    (c.kind == "midi" ? midiClips : audioClips).push_back(&c);
+            auto sortClip = [](std::vector<const sl::Clip*>& v)
+            {
+                std::sort(v.begin(), v.end(), [](const sl::Clip* a, const sl::Clip* b) { return a->startBeats < b->startBeats; });
+            };
+            sortClip(midiClips); sortClip(audioClips);
+            check("import.clip_counts", back.tracks.size() == 2 && midiClips.size() == 2 && audioClips.size() == 2,
+                  "tracks=" + juce::String((int)back.tracks.size()) + " midi=" + juce::String((int)midiClips.size())
+                  + " audio=" + juce::String((int)audioClips.size()) + " missingSamples=" + juce::String(ist.missingSamples));
+
+            if (audioClips.size() >= 2)
+            {
+                const auto* a0 = audioClips[0];
+                const auto* a1 = audioClips[1];
+                check("import.audio_beat17_start_end",
+                      isNear(a0->startBeats, 16.0) && isNear(a0->endBeats(back.bpm), 20.0) && isNear(a0->offsetSec, 0.0)
+                      && isNear(a0->durationSec, 2.0) && !a0->warpEnabled
+                      && sl::beatToBar1Based(a0->startBeats, barLen) == 5 && sl::beatToBeatInBar1Based(a0->startBeats, barLen) == 1,
+                      "start=" + juce::String(a0->startBeats, 3) + " end=" + juce::String(a0->endBeats(back.bpm), 3)
+                      + " dur=" + juce::String(a0->durationSec, 3) + " bar=" + juce::String(sl::beatToBar1Based(a0->startBeats, barLen))
+                      + " beat=" + juce::String(sl::beatToBeatInBar1Based(a0->startBeats, barLen)));
+                check("import.audio_offbar_warped",
+                      isNear(a1->startBeats, 17.25) && isNear(a1->endBeats(back.bpm), 21.25) && isNear(a1->lengthBeats, 4.0)
+                      && a1->warpEnabled && a1->warpMarkers.size() == 3 && isNear(a1->warpMarkers[1].beat, 2.0)
+                      && isNear(a1->warpMarkers[1].sec, 0.5),
+                      "start=" + juce::String(a1->startBeats, 3) + " end=" + juce::String(a1->endBeats(back.bpm), 3)
+                      + " warp=" + juce::String(a1->warpEnabled ? 1 : 0) + " markers=" + juce::String((int)a1->warpMarkers.size())
+                      + " marker1=" + (a1->warpMarkers.size() > 1 ? (juce::String(a1->warpMarkers[1].beat, 2) + "/" + juce::String(a1->warpMarkers[1].sec, 2)) : juce::String("-")));
+            }
+            if (midiClips.size() >= 2)
+            {
+                const auto* m0 = midiClips[0];
+                const auto* m1 = midiClips[1];
+                std::vector<double> abs0, abs1;
+                for (auto& n : m0->notes) abs0.push_back(m0->startBeats + n.startBeats);
+                for (auto& n : m1->notes) abs1.push_back(m1->startBeats + n.startBeats);
+                std::sort(abs0.begin(), abs0.end()); std::sort(abs1.begin(), abs1.end());
+                const bool ok0 = isNear(m0->startBeats, 16.0) && isNear(m0->lengthBeats, 4.0) && abs0.size() == 3
+                                 && isNear(abs0[0], 16.0) && isNear(abs0[1], 16.5) && isNear(abs0[2], 17.5);
+                const bool ok1 = isNear(m1->startBeats, 17.0) && isNear(m1->lengthBeats, 4.0) && abs1.size() == 2
+                                 && isNear(abs1[0], 17.25) && isNear(abs1[1], 18.5);
+                check("import.midi_beat17_aligned", ok0,
+                      "start=" + juce::String(m0->startBeats, 3) + " notesAbs=" + (abs0.size() >= 3 ? (juce::String(abs0[0], 2) + "," + juce::String(abs0[1], 2) + "," + juce::String(abs0[2], 2)) : juce::String("?")));
+                check("import.midi_offbar_roundtrip", ok1,
+                      "start=" + juce::String(m1->startBeats, 3) + " notesAbs=" + (abs1.size() >= 2 ? (juce::String(abs1[0], 2) + "," + juce::String(abs1[1], 2)) : juce::String("?")));
+            }
+
+            lines.add(allPass ? "RESULT=PASS" : "RESULT=FAIL");
+        }
+        catch (const std::exception& e) { lines.add(juce::String("EXCEPTION ") + juce::String::fromUTF8(e.what())); lines.add("RESULT=FAIL"); allPass = false; }
+        catch (...) { lines.add("EXCEPTION unknown"); lines.add("RESULT=FAIL"); allPass = false; }
         logFile.getParentDirectory().createDirectory();
         logFile.replaceWithText(lines.joinIntoString("\n"));
         quit();
@@ -1573,6 +1853,11 @@ public:
         if (commandLine.contains("--debug-warp"))
         {
             runDebugWarp(commandLine);
+            return;
+        }
+        if (commandLine.contains("--debug-live-compat"))
+        {
+            runDebugLiveCompat(commandLine);
             return;
         }
         if (commandLine.contains("--debug-export-als"))

@@ -1,4 +1,5 @@
 #include "MainComponent.h"
+#include "../TimelineUnits.h"
 #include "../Exporter.h"
 #include "../AlsImporter.h"
 #include "../AlsExporter.h"
@@ -1010,7 +1011,7 @@ namespace sl::ui
         const bool hasTe = loaded;
         const double posBeats = hasTe ? lastTelemetry.positionBeats : 0.0;
         const double bpm = juce::jmax(20.0, project.bpm);
-        const double barLen = juce::jmax(0.25, project.timeSigNum * 4.0 / juce::jmax(1, project.timeSigDen));
+        const double barLen = sl::barLengthBeats(project.timeSigNum, project.timeSigDen);
         const int bar = (int)std::floor(posBeats / barLen) + 1;
         const double beatInBar = posBeats - (bar - 1) * barLen;
         const int beatInt = (int)std::floor(beatInBar) + 1;
@@ -1166,7 +1167,7 @@ namespace sl::ui
         auto& tr = project.tracks[(size_t)ti];
         double minStart = notes.front().startBeats, maxEnd = 0.0;
         for (auto& n : notes) { minStart = juce::jmin(minStart, n.startBeats); maxEnd = juce::jmax(maxEnd, n.startBeats + n.durationBeats); }
-        const double barLen = juce::jmax(0.25, project.timeSigNum * 4.0 / juce::jmax(1, project.timeSigDen));
+        const double barLen = sl::barLengthBeats(project.timeSigNum, project.timeSigDen);
         const double clipStart = juce::jmax(0.0, std::floor(minStart / barLen) * barLen);
         Clip c;
         c.id = newId("clip");
@@ -1776,7 +1777,7 @@ namespace sl::ui
         c.durationSec = srcDur;
         double maxEnd = 0.0;
         for (auto& n : res.notes) maxEnd = juce::jmax(maxEnd, n.startBeats + n.durationBeats);
-        const double barLen = juce::jmax(0.25, project.timeSigNum * 4.0 / juce::jmax(1, project.timeSigDen));
+        const double barLen = sl::barLengthBeats(project.timeSigNum, project.timeSigDen);
         const double durBeats = srcDur > 0.0 ? srcDur / (60.0 / juce::jmax(20.0, project.bpm)) : 0.0;
         c.lengthBeats = juce::jmax(4.0, std::ceil(juce::jmax(maxEnd, durBeats) / barLen) * barLen);
         c.notes = res.notes;

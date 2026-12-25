@@ -1,4 +1,5 @@
 #include "ArrangementView.h"
+#include "../TimelineUnits.h"
 
 namespace sl::ui
 {
@@ -456,7 +457,7 @@ namespace sl::ui
         g.setColour(stroke().withAlpha(0.8f));
         g.drawHorizontalLine(ra.getBottom() - 1, 0.0f, (float)getWidth());
         if (project == nullptr) return;
-        const double barLen = juce::jmax(0.25, project->timeSigNum * 4.0 / juce::jmax(1, project->timeSigDen));
+        const double barLen = sl::barLengthBeats(project->timeSigNum, project->timeSigDen);
         g.saveState();
         g.reduceClipRegion(ra);
         // 循环区间
@@ -635,7 +636,7 @@ namespace sl::ui
 
         if (project != nullptr)
         {
-            const double barLen = juce::jmax(0.25, project->timeSigNum * 4.0 / juce::jmax(1, project->timeSigDen));
+            const double barLen = sl::barLengthBeats(project->timeSigNum, project->timeSigDen);
             const double endBeat = viewStartBeats + visibleBeats() + 1.0;
             if (project->loopEnabled)
             {

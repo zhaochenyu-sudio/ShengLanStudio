@@ -1,5 +1,6 @@
 #include "AlsImporter.h"
 #include "Dsp.h"
+#include "TimelineUnits.h"
 #include <algorithm>
 #include <functional>
 #include <set>
@@ -173,11 +174,40 @@ namespace
         int vel = 90;
     };
 
+    // 编排位置以 AudioClip/MidiClip 的 Time 属性为准（Live 10-12 均为 0 起始的拍）；
+    // CurrentStart 是当前可见窗口起点（正常与 Time 相同），仅作为旧格式缺失 Time 时的兜底。
+    // 绝不把该值当小节或 16 分音符：Live 中第 17 拍（1 起始）= 16.0 拍 = 4/4 第 5 小节第 1 拍。
     static double clipAttrStart(juce::XmlElement* clip)
     {
+        if (clip != nullptr && clip->hasAttribute("Time"))
+            return attrNum(clip, "Time", 0.0);
         if (auto* cs = childEl(clip, "CurrentStart"); cs && cs->hasAttribute("Value"))
             return valueNum(cs, 0.0);
-        return attrNum(clip, "Time", 0.0);
+        return 0.0;
+    }
+
+    // 音频片段长度（拍）：CurrentEnd - CurrentStart 是拍；
+    // 只有缺失/无效时才回退到 Loop 区域，并按 IsWarped 区分单位：
+    // Warp 片段的 LoopStart/LoopEnd 是内容拍，非 Warp 片段的 LoopStart/LoopEnd 是秒。
+    static double audioClipLengthBeats(juce::XmlElement* clip, double secPerBeat, double fallbackBeats = 4.0)
+    {
+        const double cs = clipAttrStart(clip);
+        auto* ceEl = childEl(clip, "CurrentEnd");
+        if (ceEl != nullptr && ceEl->hasAttribute("Value"))
+        {
+            const double len = valueNum(ceEl, cs + fallbackBeats) - cs;
+            if (len > 0.002) return len;
+        }
+        auto* loop = childEl(clip, "Loop");
+        const double ls = childNum(loop, "LoopStart", 0.0);
+        const double le = childNum(loop, "LoopEnd", 0.0);
+        if (le > ls + 1.0e-5)
+        {
+            const bool warped = childBool(clip, "IsWarped", false);
+            const double len = warped ? (le - ls) : ((le - ls) / juce::jmax(0.05, secPerBeat));
+            if (len > 0.002) return len;
+        }
+        return fallbackBeats;
     }
 
     static double childAttrOr(juce::XmlElement* parent, const char* tag, double def)
@@ -799,6 +829,7 @@ namespace
     if (tsNum < 1 || tsNum > 16 || tsDen < 1 || tsDen > 16 || tsId < 0) { tsNum = 4; tsDen = 4; }
     p.timeSigNum = tsNum;
     p.timeSigDen = tsDen;
+    const double projectSpb = 60.0 / juce::jmax(20.0, p.bpm);
     p.masterVolume = clampd(valueNum(pathEl(mainMixer, { "Volume", "Manual" }), 0.85), 0.0, 2.5);
     if (p.masterVolume <= 0.0001 && pathEl(mainMixer, { "Volume", "Manual" }) == nullptr) p.masterVolume = 0.85;
     mapLiveMasterDevices(mainTrack, p.masterFx, stats);
@@ -878,12 +909,7 @@ namespace
                         tt.sessionClips.emplace_back(slotIndex, ce);
                         double len = 4.0;
                         if (ce->hasTagName("MidiClip")) len = midiContentLenBeats(ce);
-                        else
-                        {
-                            const double cs = clipAttrStart(ce);
-                            const double ceBeats = childNum(ce, "CurrentEnd", cs + 4.0);
-                            if (ceBeats > cs + 1.0e-5) len = ceBeats - cs;
-                        }
+                        else len = audioClipLengthBeats(ce, projectSpb, 4.0);
                         tt.sessionMaxLen = juce::jmax(tt.sessionMaxLen, len);
                     }
                 }
@@ -907,12 +933,7 @@ namespace
             {
                 double len = 4.0;
                 if (sc.second->hasTagName("MidiClip")) len = midiContentLenBeats(sc.second);
-                else
-                {
-                    const double cs = clipAttrStart(sc.second);
-                    const double ce = childNum(sc.second, "CurrentEnd", cs + 4.0);
-                    len = (ce > cs + 1.0e-5) ? (ce - cs) : 4.0;
-                }
+                else len = audioClipLengthBeats(sc.second, projectSpb, 4.0);
                 auto it = slotMaxLen.find(sc.first);
                 if (it == slotMaxLen.end()) slotMaxLen[sc.first] = len;
                 else it->second = juce::jmax(it->second, len);
@@ -1055,7 +1076,8 @@ namespace
                 c.fadeInSec = juce::jlimit(0.0, c.durationSec * 0.5, firstFadeIn);
                 c.fadeOutSec = juce::jlimit(0.0, c.durationSec * 0.5, lastFadeOut);
                 c.warpEnabled = hasWarpMap;
-                c.warpContentStartBeats = warpContentStart;
+                // warpContentStartBeats 仅在 Warp 启用时表示内容拍；非 Warp 片段的起播位置只存 offsetSec（秒）
+                c.warpContentStartBeats = hasWarpMap ? warpContentStart : 0.0;
                 c.warpMarkers = warpPoints;
                 stats.audioClips++;
                 if (isSession) stats.sessionClips++;
@@ -1098,14 +1120,7 @@ namespace
             }
             else if (clip->hasTagName("AudioClip"))
             {
-                const double cs = clipAttrStart(clip);
-                double len = childNum(clip, "CurrentEnd", cs + 4.0) - cs;
-                if (len <= 0.002)
-                {
-                    const double ls = childNum(childEl(clip, "Loop"), "LoopStart", 0.0);
-                    const double le = childNum(childEl(clip, "Loop"), "LoopEnd", ls + 4.0);
-                    if (le > ls + 1.0e-5) len = le - ls;
-                }
+                const double len = audioClipLengthBeats(clip, spb, 4.0);
                 importAudioClip(clip, start, len, false);
             }
         }
@@ -1123,9 +1138,7 @@ namespace
                 }
                 else if (clip->hasTagName("AudioClip"))
                 {
-                    const double cs = clipAttrStart(clip);
-                    double len = childNum(clip, "CurrentEnd", cs + 4.0) - cs;
-                    if (len <= 0.002) len = 4.0;
+                    const double len = audioClipLengthBeats(clip, spb, 4.0);
                     importAudioClip(clip, start, len, true);
                 }
             }
@@ -1135,15 +1148,11 @@ namespace
         p.tracks.push_back(std::move(t));
     }
 
-    // 循环区间与工程长度
+    // 循环区间与工程长度（Transport 的 LoopStart / LoopLength 均为拍）
     double maxEnd = 0.0;
-    const double spb = 60.0 / juce::jmax(20.0, p.bpm);
     for (auto& t : p.tracks)
         for (auto& c : t.clips)
-        {
-            const double end = c.kind == "midi" ? c.startBeats + c.lengthBeats : c.startBeats + c.durationSec / spb;
-            maxEnd = juce::jmax(maxEnd, end);
-        }
+            maxEnd = juce::jmax(maxEnd, c.endBeats(p.bpm));
     auto* transport = childEl(liveSet, "Transport");
     const bool loopOn = valueBool(pathEl(transport, { "LoopOn" }), false);
     const double loopStart = juce::jmax(0.0, valueNum(pathEl(transport, { "LoopStart" }), 0.0));
@@ -1157,7 +1166,8 @@ namespace
     else
     {
         p.loopStartBeats = 0.0;
-        const double rounded = std::ceil(juce::jmax(16.0, maxEnd) / 4.0) * 4.0;
+        const double barLen = sl::barLengthBeats(p.timeSigNum, p.timeSigDen);
+        const double rounded = std::ceil(juce::jmax(16.0, maxEnd) / barLen) * barLen;
         p.loopEndBeats = rounded;
     }
 

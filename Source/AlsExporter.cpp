@@ -1,4 +1,5 @@
 #include "AlsExporter.h"
+#include "TimelineUnits.h"
 #include <set>
 #include <map>
 #include <functional>
@@ -212,13 +213,18 @@ namespace sl
         auto* clipAudioProto = xmlChild(clipsRoot.get(), "AudioClip");
         if (clipMidiProto == nullptr || clipAudioProto == nullptr) return fail("片段模板结构无效");
 
-        // 工程全局设置
+        // 工程全局设置（所有位置/长度统一按拍写入 Live 的 Time / CurrentStart / CurrentEnd）
+        const double barLen = sl::barLengthBeats(project.timeSigNum, project.timeSigDen);
         double maxEndBeats = 16.0;
         for (auto& t : project.tracks)
             for (auto& c : t.clips)
-                maxEndBeats = juce::jmax(maxEndBeats, c.kind == "midi" ? c.startBeats + c.lengthBeats
-                                                                       : c.startBeats + ((c.warpEnabled && c.warpMarkers.size() >= 2 && c.lengthBeats > 0.01)
-                                                                           ? c.lengthBeats : c.durationSec * project.bpm / 60.0));
+            {
+                const bool warped = c.kind == "audio" && c.warpEnabled && c.warpMarkers.size() >= 2 && c.lengthBeats > 0.01;
+                const double endB = c.kind == "midi" ? (c.startBeats + c.lengthBeats)
+                                                     : (warped ? (c.startBeats + c.lengthBeats)
+                                                               : (c.startBeats + c.durationSec * project.bpm / 60.0));
+                maxEndBeats = juce::jmax(maxEndBeats, endB);
+            }
         {
             auto* mainTrack = xmlChild(liveSet, "MasterTrack");
             if (mainTrack == nullptr) mainTrack = xmlChild(liveSet, "MainTrack");
@@ -379,18 +385,26 @@ namespace sl
                 for (auto& c : t.clips)
                 {
                     if (c.kind != "midi") continue;
+                    // Live 的 MIDI 内容坐标以片段所在小节的起点为 0：
+                    // LoopStart = 片段在所在小节内的偏移；音符 Time = 该偏移 + 片段内局部拍。
+                    // 例如 120BPM 4/4 第 17 拍（start=16）落在小节起点，LoopStart=0；
+                    // 若片段起点为 17 拍（第 5 小节第 2 拍），则 LoopStart=1，音符 Time 也要整体 +1，
+                    // 否则 Live 会把局部拍直接贴到小节线，造成整段音符提前/裁切。
+                    const double loopOffset = sl::liveMidiLoopOffset(c.startBeats, barLen);
+                    const double clipLen = juce::jmax(0.05, c.lengthBeats);
+                    const double loopEnd = loopOffset + clipLen;
                     auto clip = std::make_unique<juce::XmlElement>(*clipMidiProto);
                     clip->setAttribute("Id", nextClipId++);
                     clip->setAttribute("Time", numStr(c.startBeats));
                     setVal(clip.get(), { "CurrentStart" }, numStr(c.startBeats));
-                    setVal(clip.get(), { "CurrentEnd" }, numStr(c.startBeats + juce::jmax(0.05, c.lengthBeats)));
-                    setVal(clip.get(), { "Loop", "LoopStart" }, "0");
-                    setVal(clip.get(), { "Loop", "LoopEnd" }, numStr(juce::jmax(0.05, c.lengthBeats)));
+                    setVal(clip.get(), { "CurrentEnd" }, numStr(c.startBeats + clipLen));
+                    setVal(clip.get(), { "Loop", "LoopStart" }, numStr(loopOffset));
+                    setVal(clip.get(), { "Loop", "LoopEnd" }, numStr(loopEnd));
                     setVal(clip.get(), { "Loop", "StartRelative" }, "0");
                     setVal(clip.get(), { "Loop", "LoopOn" }, "true");
-                    setVal(clip.get(), { "Loop", "OutMarker" }, numStr(juce::jmax(0.05, c.lengthBeats)));
-                    setVal(clip.get(), { "Loop", "HiddenLoopStart" }, "0");
-                    setVal(clip.get(), { "Loop", "HiddenLoopEnd" }, numStr(juce::jmax(0.05, c.lengthBeats)));
+                    setVal(clip.get(), { "Loop", "OutMarker" }, numStr(loopEnd));
+                    setVal(clip.get(), { "Loop", "HiddenLoopStart" }, numStr(loopOffset));
+                    setVal(clip.get(), { "Loop", "HiddenLoopEnd" }, numStr(loopEnd));
                     setVal(clip.get(), { "Name" }, c.name.isNotEmpty() ? c.name : juce::String("MIDI Clip"));
                     setVal(clip.get(), { "Color" }, juce::String(colorIdx));
                     setVal(clip.get(), { "Disabled" }, "false");
@@ -409,7 +423,7 @@ namespace sl
                         for (auto* n : kv.second)
                         {
                             auto* ev = kn->createNewChildElement("MidiNoteEvent");
-                            ev->setAttribute("Time", numStr(n->startBeats));
+                            ev->setAttribute("Time", numStr(loopOffset + n->startBeats));
                             ev->setAttribute("Duration", numStr(juce::jmax(0.01, n->durationBeats)));
                             ev->setAttribute("Velocity", juce::String(juce::jlimit(1, 127, n->velocity)));
                             ev->setAttribute("OffVelocity", "64");
@@ -455,16 +469,21 @@ namespace sl
                     const bool warped = c.warpEnabled && c.warpMarkers.size() >= 2;
                     const double start = c.startBeats;
                     const double warpOutBeats = juce::jmax(0.05, c.lengthBeats > 0.01 ? c.lengthBeats : c.durationSec * project.bpm / 60.0);
-                    const double end = c.startBeats + (warped ? warpOutBeats : juce::jmax(0.05, c.durationSec * project.bpm / 60.0));
+                    // CurrentStart / CurrentEnd 始终是编排拍；Loop 区域在 Warp 时是内容拍，非 Warp 时是素材秒
+                    const double end = warped ? (start + warpOutBeats)
+                                              : (start + juce::jmax(0.05, c.durationSec * project.bpm / 60.0));
                     setVal(clip.get(), { "CurrentStart" }, numStr(start));
                     setVal(clip.get(), { "CurrentEnd" }, numStr(end));
                     setVal(clip.get(), { "Loop", "StartRelative" }, "0");
                     setVal(clip.get(), { "Loop", "LoopOn" }, "false");
+                    double loopStartVal = 0.0, loopEndVal = 0.0;
                     if (warped)
                     {
                         setVal(clip.get(), { "IsWarped" }, "true");
-                        setVal(clip.get(), { "Loop", "LoopStart" }, numStr(c.warpContentStartBeats));
-                        setVal(clip.get(), { "Loop", "LoopEnd" }, numStr(c.warpContentStartBeats + warpOutBeats));
+                        loopStartVal = c.warpContentStartBeats;
+                        loopEndVal = c.warpContentStartBeats + warpOutBeats;
+                        setVal(clip.get(), { "Loop", "LoopStart" }, numStr(loopStartVal));
+                        setVal(clip.get(), { "Loop", "LoopEnd" }, numStr(loopEndVal));
                         auto* wm = xmlEnsure(clip.get(), "WarpMarkers");
                         wm->deleteAllChildElements();
                         int idx = 0;
@@ -482,13 +501,15 @@ namespace sl
                     else
                     {
                         setVal(clip.get(), { "IsWarped" }, "false");
-                        setVal(clip.get(), { "Loop", "LoopStart" }, numStr(juce::jmax(0.0, c.offsetSec)));
-                        setVal(clip.get(), { "Loop", "LoopEnd" }, numStr(juce::jmax(0.0, c.offsetSec) + juce::jmax(0.02, c.durationSec)));
+                        loopStartVal = juce::jmax(0.0, c.offsetSec);
+                        loopEndVal = loopStartVal + juce::jmax(0.02, c.durationSec);
+                        setVal(clip.get(), { "Loop", "LoopStart" }, numStr(loopStartVal));
+                        setVal(clip.get(), { "Loop", "LoopEnd" }, numStr(loopEndVal));
                         if (auto* wm = xmlChild(clip.get(), "WarpMarkers")) wm->deleteAllChildElements();
                     }
-                    setVal(clip.get(), { "Loop", "OutMarker" }, "0");
-                    setVal(clip.get(), { "Loop", "HiddenLoopStart" }, "0");
-                    setVal(clip.get(), { "Loop", "HiddenLoopEnd" }, numStr(juce::jmax(0.05, c.lengthBeats)));
+                    setVal(clip.get(), { "Loop", "OutMarker" }, numStr(loopEndVal));
+                    setVal(clip.get(), { "Loop", "HiddenLoopStart" }, numStr(loopStartVal));
+                    setVal(clip.get(), { "Loop", "HiddenLoopEnd" }, numStr(loopEndVal));
                     setVal(clip.get(), { "Name" }, c.name.isNotEmpty() ? c.name : juce::String("Audio Clip"));
                     setVal(clip.get(), { "Color" }, juce::String(colorIdx));
                     setVal(clip.get(), { "Disabled" }, "false");
