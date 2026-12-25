@@ -1,0 +1,26 @@
+# 构建产物
+build/
+build_asio/
+dist/
+cmake-build-*/
+.vs/
+out/
+
+# 第三方依赖（体积大，按 README 自行放置）
+third_party/
+
+# 模型权重与二进制（体积超过 GitHub 单文件限制）
+Models/htdemucs_fp16weights.onnx
+Models/whisper/
+Models/whisper_download/
+
+# 运行时/缓存/临时文件
+*.log
+*.tmp
+*.wav
+*.mp3
+*.flac
+*.aistudio
+*.als
+Thumbs.db
+.DS_Store
