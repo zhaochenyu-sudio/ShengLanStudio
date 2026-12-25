@@ -45,7 +45,7 @@
 2. 运行安装程序，可自定义安装目录；安装包内含用户协议、模型与 ONNX Runtime 运行库。
 3. 安装完成后桌面会生成「声澜 Studio」快捷方式。
 
-> 说明：安装包中已包含运行所需模型；源码仓库不提交大体积权重（见下文「依赖与模型」）。
+> 说明：安装包中已包含运行所需全部模型（HT-Demucs、Whisper base 与轻量模型），普通用户无需单独下载任何模型文件。从源码构建的用户可下载 Releases 中的 `ShengLanStudio-2.9.0-Models.zip` 模型包（约 267 MB），解压到项目根目录即可得到 `Models/htdemucs_fp16weights.onnx` 与 `Models/whisper/`。
 
 ---
 
