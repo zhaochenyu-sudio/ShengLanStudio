@@ -13,6 +13,7 @@
 #include "VstHost.h"
 #include "MidiControl.h"
 #include "DjRemix.h"
+#include "LocalComposer.h"
 #include <thread>
 #include <cstdlib>
 #ifdef _WIN32
@@ -1526,6 +1527,216 @@ public:
         return true;
     }
 
+    // 内置音色生成库试听/指标：--debug-soundbank <outDir> <tag> [budgetMs] [--stems]
+    bool runDebugSoundbank(const juce::String& commandLine)
+    {
+        auto args = juce::StringArray::fromTokens(commandLine, " ", "\"");
+        args.removeEmptyStrings();
+        const int idx = args.indexOf("--debug-soundbank");
+        if (idx < 0 || idx + 2 >= args.size()) return false;
+        const juce::File outDir(args[idx + 1].unquoted());
+        outDir.createDirectory();
+        const juce::String tag = args[idx + 2].unquoted();
+        int budgetMs = 1200;
+        bool exportStems = false;
+        juce::String onlyId;
+        for (int i = idx + 3; i < args.size(); ++i)
+        {
+            if (args[i] == "--stems") exportStems = true;
+            else if (args[i] == "--only" && i + 1 < args.size()) onlyId = args[++i];
+            else if (args[i].containsOnly("0123456789")) budgetMs = args[i].getIntValue();
+        }
+        struct CaseDef { const char* id; const char* style; const char* key; double bpm; int bars; int seed; };
+        const CaseDef cases[] = {
+            { "lofi_c_minor", "lofi", "C minor", 92.0, 8, 101 },
+            { "synthwave_a_minor", "synthwave", "A minor", 108.0, 8, 202 },
+            { "house_g_minor", "house", "G minor", 122.0, 8, 303 },
+            { "pop_f_major", "pop", "F major", 104.0, 8, 404 },
+            { "cinematic_d_minor", "cinematic", "D minor", 86.0, 8, 505 },
+            { "ambient_e_major", "ambient", "E major", 72.0, 8, 606 }
+        };
+        auto writeWav = [](const juce::File& f, const juce::AudioBuffer<float>& b, double sr) -> bool
+        {
+            f.deleteFile();
+            std::unique_ptr<juce::OutputStream> stream(new juce::FileOutputStream(f));
+            if (!static_cast<juce::FileOutputStream*>(stream.get())->openedOk()) return false;
+            juce::WavAudioFormat wav;
+            auto opts = juce::AudioFormatWriterOptions().withSampleRate(sr).withNumChannels(juce::jmax(1, b.getNumChannels())).withBitsPerSample(24);
+            auto writer = wav.createWriterFor(stream, opts);
+            if (writer == nullptr) return false;
+            writer->writeFromAudioSampleBuffer(b, 0, b.getNumSamples());
+            writer.reset();
+            return true;
+        };
+        auto keyScale = [](const juce::String& key, int& root, bool& minor)
+        {
+            const auto low = key.trim().toLowerCase();
+            root = 0; minor = true;
+            static const char* names[] = { "c", "c#", "d", "d#", "e", "f", "f#", "g", "g#", "a", "a#", "b" };
+            for (int i = 0; i < 12; ++i)
+            {
+                juce::String n(names[i]);
+                if (low.startsWith(n + " ") || low == n) { root = i; break; }
+            }
+            if (low.startsWith("db")) root = 1;
+            if (low.startsWith("eb")) root = 3;
+            if (low.startsWith("gb")) root = 6;
+            if (low.startsWith("ab")) root = 8;
+            if (low.startsWith("bb")) root = 10;
+            minor = low.contains("min") || low.contains("小调") || low.contains("m ") || low.endsWith("m");
+            if (low.contains("major") || low.contains("大调")) minor = false;
+        };
+        auto analyze = [&](const sl::ComposeResult& res, double bpm, double elapsedMs, int selectedCand, double engineScore)
+        {
+            const int n = res.stems.empty() ? 0 : res.stems[0].buffer.getNumSamples();
+            if (n <= 0) return juce::String();
+            float peak = 0.0, sumSq = 0.0; int clip = 0;
+            juce::AudioBuffer<float> mix(2, n); mix.clear();
+            const float gains[] = { 0.85f, 0.80f, 0.70f, 0.62f, 0.55f, 0.6f };
+            for (int s = 0; s < (int)res.stems.size(); ++s)
+            {
+                const auto& src = res.stems[(size_t)s].buffer;
+                const float g = gains[juce::jmin(s, 5)];
+                for (int ch = 0; ch < 2; ++ch)
+                {
+                    const auto* in = src.getReadPointer(juce::jmin(ch, src.getNumChannels() - 1));
+                    auto* out = mix.getWritePointer(ch);
+                    for (int i = 0; i < n; ++i) out[i] += in[i] * g;
+                }
+            }
+            for (int ch = 0; ch < 2; ++ch)
+                for (int i = 0; i < n; ++i)
+                {
+                    const float v = mix.getReadPointer(ch)[i];
+                    peak = juce::jmax(peak, std::abs(v));
+                    sumSq += v * v;
+                    if (std::abs(v) >= 0.999f) ++clip;
+                }
+            if (peak > 1e-6f) mix.applyGain(0.891f / peak);
+            const auto file = outDir.getChildFile(tag + "_" + juce::String(res.key).replaceCharacters(" #", "__") + "_" + res.style + ".wav");
+            writeWav(file, mix, res.sampleRate);
+            peak = 0.0f; sumSq = 0.0; clip = 0; float sideSq = 0.0f, midSq = 0.0f;
+            const auto* ml = mix.getReadPointer(0); const auto* mr = mix.getReadPointer(1);
+            for (int i = 0; i < n; ++i)
+            {
+                const float l = ml[i], r = mr[i];
+                const float m = 0.5f * (l + r), sd = 0.5f * (l - r);
+                peak = juce::jmax(peak, juce::jmax(std::abs(l), std::abs(r)));
+                sumSq += (double)(l * l + r * r) * 0.5;
+                midSq += m * m; sideSq += sd * sd;
+                if (std::abs(l) >= 0.999f || std::abs(r) >= 0.999f) ++clip;
+                if (std::abs(l) + std::abs(r) < 1e-4f) ++clip; // silence counter reused below
+            }
+            const float rms = (float)std::sqrt(sumSq / (double)n);
+            const float peakDb = 20.0f * std::log10(juce::jmax(1e-6f, peak));
+            const float rmsDb = 20.0f * std::log10(juce::jmax(1e-6f, rms));
+            // 和声/调内能量占比：只分析有音高的分轨（lead+chords+pad），用 Goertzel 计算 chroma
+            std::vector<float> tonal((size_t)n, 0.0f);
+            for (int s = 0; s < (int)res.stems.size(); ++s)
+            {
+                const auto& role = res.stems[(size_t)s].role;
+                const float g = role == "lead" ? 1.0f : role == "chords" ? 0.8f : role == "pad" ? 0.45f : role == "bass" ? 0.35f : 0.0f;
+                if (g <= 0.0f) continue;
+                const auto& src = res.stems[(size_t)s].buffer;
+                const auto* a = src.getReadPointer(0); const auto* b = src.getReadPointer(src.getNumChannels() > 1 ? 1 : 0);
+                for (int i = 0; i < n; ++i) tonal[(size_t)i] += g * 0.5f * (a[i] + b[i]);
+            }
+            const int win = 8192;
+            const int frames = juce::jlimit(4, 24, n / 40960 + 4);
+            double chroma[12] = { 0 }; double totalTone = 0.0; double outOfKey = 0.0;
+            int kroot = 0; bool kminor = true; keyScale(res.key, kroot, kminor);
+            int scaleMask = 0;
+            static const int majorScale[7] = { 0, 2, 4, 5, 7, 9, 11 };
+            static const int minorScale[7] = { 0, 2, 3, 5, 7, 8, 10 };
+            for (int d = 0; d < 7; ++d) scaleMask |= 1 << ((kroot + (kminor ? minorScale[d] : majorScale[d])) % 12);
+            for (int f = 0; f < frames; ++f)
+            {
+                const int start = (int)((double)f * (double)(n - win) / (double)juce::jmax(1, frames - 1));
+                for (int m = 48; m <= 83; ++m)
+                {
+                    const double freq = 440.0 * std::pow(2.0, (m - 69) / 12.0);
+                    const double w = 2.0 * juce::MathConstants<double>::pi * freq / res.sampleRate;
+                    const double coeff = 2.0 * std::cos(w);
+                    double s1 = 0.0, s2 = 0.0;
+                    for (int i = 0; i < win; ++i)
+                    {
+                        const double hann = 0.5 - 0.5 * std::cos(2.0 * juce::MathConstants<double>::pi * i / (win - 1));
+                        const double s = tonal[(size_t)(start + i)] * hann + coeff * s1 - s2;
+                        s2 = s1; s1 = s;
+                    }
+                    const double p = s1 * s1 + s2 * s2 - coeff * s1 * s2;
+                    chroma[m % 12] += p;
+                    totalTone += p;
+                    if (scaleMask & (1 << (m % 12))) outOfKey += p;
+                }
+            }
+            double entropy = 0.0;
+            for (int p = 0; p < 12; ++p)
+            {
+                const double prob = chroma[p] / juce::jmax(1e-12, totalTone);
+                if (prob > 1e-9) entropy -= prob * std::log(prob);
+            }
+            entropy /= std::log(12.0);
+            // 小节 RMS 波动
+            const double barSamples = (60.0 / juce::jmax(20.0, bpm)) * 4.0 * res.sampleRate;
+            double barMin = 1e9, barMax = -1e9, barMean = 0.0; int bars = 0;
+            for (int i = 0; i < n; i += (int)juce::jmax(1.0, barSamples))
+            {
+                const int len = juce::jmin((int)barSamples, n - i);
+                if (len <= 0) break;
+                const double r = mix.getRMSLevel(0, i, len);
+                barMin = juce::jmin(barMin, r); barMax = juce::jmax(barMax, r); barMean += r; ++bars;
+            }
+            barMean /= juce::jmax(1, bars);
+            const double barSpreadDb = 20.0 * std::log10(juce::jmax(1e-5, barMax) / juce::jmax(1e-5, barMin));
+            const double inKey = outOfKey / juce::jmax(1e-12, totalTone); // 上面累加的是调内音高能量
+            const double sideRatio = std::sqrt(sideSq / juce::jmax(1e-9f, midSq));
+            juce::String row;
+            row << res.style << "\t" << res.key << "\t" << juce::String(res.bpm, 1) << "\t" << res.bars << "\t"
+                << (int)(n / res.sampleRate) << "\t" << juce::String(elapsedMs, 0) << "\t"
+                << juce::String(selectedCand) << "\t" << juce::String(engineScore, 3) << "\t"
+                << juce::String(peakDb, 2) << "\t" << juce::String(rmsDb, 2) << "\t"
+                << juce::String(peakDb - rmsDb, 2) << "\t" << juce::String(inKey * 100.0, 2) << "\t"
+                << juce::String(entropy, 3) << "\t" << juce::String(barSpreadDb, 2) << "\t"
+                << juce::String(sideRatio, 3) << "\t" << file.getFileName();
+            juce::Logger::writeToLog(juce::String("SOUNDBANK_ROW\t") + row);
+            return row;
+        };
+        const auto logFile = outDir.getChildFile("metrics_" + tag + ".tsv");
+        const auto selectFile = outDir.getChildFile("selection_" + tag + ".tsv");
+        juce::String out;
+        out << "tag\tfile\tstyle\tkey\tbpm\tbars\tdurationSec\telapsedMs\tselectedCandidate\tengineScore\tpeakDb\trmsDb\tcrestDb\tinKeyPct\tchromaEntropy\tbarSpreadDb\tsideRatio\twav\n";
+        juce::String selOut = "file\tstyle\tkey\tcandidatesEvaluated\tcandidatesRendered\tselectedCandidate\tqualityScore\telapsedMs\n";
+        for (const auto& c : cases)
+        {
+            if (onlyId.isNotEmpty() && onlyId != c.id) continue;
+            sl::ComposeRequest req;
+            req.prompt = juce::String("audition ") + c.id;
+            req.style = c.style; req.key = c.key; req.bpm = c.bpm; req.bars = c.bars; req.seed = c.seed;
+            req.budgetMs = budgetMs;
+            const auto t0 = juce::Time::getMillisecondCounterHiRes();
+            auto res = sl::composeLocalMusic(req, 48000, {});
+            const auto t1 = juce::Time::getMillisecondCounterHiRes();
+            const double elapsed = t1 - t0;
+            const auto row = analyze(res, c.bpm, elapsed, res.selectedCandidate, res.qualityScore);
+            out << tag << "\t" << c.id << "\t" << row << "\n";
+            selOut << c.id << "\t" << res.style << "\t" << res.key << "\t" << res.candidatesEvaluated << "\t"
+                   << res.candidatesRendered << "\t" << res.selectedCandidate << "\t" << juce::String(res.qualityScore, 2)
+                   << "\t" << juce::String(elapsed, 1) << "\n";
+            if (exportStems && res.ok)
+            {
+                const auto stemDir = outDir.getChildFile("stems_" + tag);
+                stemDir.createDirectory();
+                for (const auto& st : res.stems)
+                    writeWav(stemDir.getChildFile(juce::String(c.id) + "_" + st.role + ".wav"), st.buffer, res.sampleRate);
+            }
+        }
+        logFile.replaceWithText(out);
+        selectFile.replaceWithText(selOut);
+        quit();
+        return true;
+    }
+
     // 开发期命令行自检：--debug-remix-analysis <wav> <out.txt> [maxSec]
     //                  --debug-remix <wav> <outDir> [preset] [maxSec]
     bool runDebugRemix(const juce::String& commandLine)
@@ -1917,6 +2128,11 @@ public:
                 outFile.replaceWithText(sl::ui::formatRemixLogForDisplay(inFile));
             }
             quit();
+            return;
+        }
+        if (commandLine.contains("--debug-soundbank"))
+        {
+            runDebugSoundbank(commandLine);
             return;
         }
         if (commandLine.contains("--debug-remix"))

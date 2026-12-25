@@ -172,7 +172,7 @@ namespace sl::ui
 
     private:
         juce::TextEditor promptEditor;
-        juce::ComboBox styleCombo, keyCombo, barsCombo;
+        juce::ComboBox styleCombo, keyCombo, barsCombo, qualityCombo;
         juce::Slider bpmSlider, seedSlider;
         juce::TextButton genBtn { "生成五轨分轨" };
         juce::Label statusLabel;

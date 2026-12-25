@@ -1280,6 +1280,12 @@ namespace sl::ui
         barsCombo.setSelectedId(8, juce::dontSendNotification);
         addAndMakeVisible(barsCombo);
 
+        qualityCombo.addItem("快速 · 约 0.7 秒", 1);
+        qualityCombo.addItem("标准 · 约 1.8 秒", 2);
+        qualityCombo.addItem("精修 · 约 3.5 秒", 3);
+        qualityCombo.setSelectedId(2, juce::dontSendNotification);
+        addAndMakeVisible(qualityCombo);
+
         bpmSlider.setSliderStyle(juce::Slider::LinearHorizontal);
         bpmSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 54, 22);
         bpmSlider.setRange(70.0, 160.0, 1.0);
@@ -1313,8 +1319,9 @@ namespace sl::ui
         styleCombo.setBounds(16, 180, 154, 28);
         keyCombo.setBounds(180, 180, 190, 28);
         barsCombo.setBounds(380, 180, 110, 28);
-        bpmSlider.setBounds(16, 236, 196, 28);
-        seedSlider.setBounds(226, 236, 196, 28);
+        bpmSlider.setBounds(16, 236, 154, 28);
+        seedSlider.setBounds(184, 236, 146, 28);
+        qualityCombo.setBounds(346, 236, 218, 28);
         genBtn.setBounds(16, 280, 184, 34);
         progressBar.setBounds(210, 286, w - 226, 22);
         statusLabel.setBounds(16, 324, w - 32, 72);
@@ -1328,7 +1335,7 @@ namespace sl::ui
         g.drawText("AI 创作 · 本地五轨灵感生成", 16, 8, getWidth() - 32, 30, juce::Justification::centredLeft, false);
         g.setColour(dim());
         g.setFont(font(10.2f));
-        g.drawFittedText("纯 C++ 本地合成引擎，无网络依赖：一次生成 鼓组 / 贝斯 / 和声 / 主旋律 / 铺底 五条分轨", 16, 38, getWidth() - 32, 18, juce::Justification::centredLeft, 1);
+        g.drawFittedText("纯 C++ 本地合成引擎，无网络依赖：调式/和声约束、乐句动机、人性化律动与候选择优，一次生成 鼓组 / 贝斯 / 和声 / 主旋律 / 铺底 五条分轨", 16, 38, getWidth() - 32, 18, juce::Justification::centredLeft, 2);
         g.setColour(dim());
         g.setFont(font(10.5f));
         g.drawText("灵感描述（可留空）", 16, 62, 220, 16, juce::Justification::centredLeft, false);
@@ -1336,7 +1343,8 @@ namespace sl::ui
         g.drawText("调性", 180, 162, 150, 16, juce::Justification::centredLeft, false);
         g.drawText("长度", 380, 162, 100, 16, juce::Justification::centredLeft, false);
         g.drawText("速度 BPM", 16, 218, 150, 16, juce::Justification::centredLeft, false);
-        g.drawText("随机种子（0 = 随机）", 226, 218, 180, 16, juce::Justification::centredLeft, false);
+        g.drawText("随机种子", 184, 218, 130, 16, juce::Justification::centredLeft, false);
+        g.drawText("打磨时长（候选择优）", 346, 218, 210, 16, juce::Justification::centredLeft, false);
     }
 
     void GeneratorDialog::startGenerate()
@@ -1354,6 +1362,8 @@ namespace sl::ui
         req.bpm = bpmSlider.getValue();
         req.bars = juce::jmax(4, barsCombo.getSelectedId());
         req.seed = (int)seedSlider.getValue();
+        const int qid = qualityCombo.getSelectedId();
+        req.budgetMs = qid == 1 ? 700 : (qid == 3 ? 3500 : 1800);
         if (req.seed == 0) req.seed = juce::Random::getSystemRandom().nextInt(90000) + 1;
         auto flag = alive;
         juce::Component::SafePointer<GeneratorDialog> safe(this);
