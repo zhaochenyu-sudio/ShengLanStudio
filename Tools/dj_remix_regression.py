@@ -43,6 +43,21 @@ DEFAULT_CASES = [
     {"id": "yidian_warm", "source": r"D:\Temp\remix_test\yidian_src.wav", "cache": "shared", "note": "同 yidian / 命中分轨缓存（默认缓存加速路径）"},
 ]
 
+# 真实歌曲验证集：来自本机 D:\Backup\Music，仅保留原曲；已排除文件名带备注的
+# 分轨/伴奏/降调/duplicate(.1)/DJ 混音/Prism 录音等特殊裁剪文件。
+REAL_CASES = [
+    {"id": "guojing_nextdawn", "source": r"D:\ShengLanNative\automation\auditions\airemax_opt\real_bench\sources\guojing_nextdawn.wav",
+     "cache": "shared", "note": "真实歌曲：郭静 - 下一个天亮（女声流行抒情，4:27）"},
+    {"id": "fuhao_henan", "source": r"D:\ShengLanNative\automation\auditions\airemax_opt\real_bench\sources\fuhao_henan.wav",
+     "cache": "shared", "note": "真实歌曲：付豪 - 只有河南（男声流行，3:15）"},
+    {"id": "luogao_senlin", "source": r"D:\ShengLanNative\automation\auditions\airemax_opt\real_bench\sources\luogao_senlin.wav",
+     "cache": "shared", "note": "真实歌曲：罗高丞 - 森林时光（短曲，1:01）"},
+    {"id": "changluo_luoyang", "source": r"D:\ShengLanNative\automation\auditions\airemax_opt\real_bench\sources\changluo_luoyang.wav",
+     "cache": "shared", "note": "真实歌曲：昌洛伟 - 四月洛阳（男声民谣/流行，5:08）"},
+    {"id": "tobu_colors", "source": r"D:\ShengLanNative\automation\auditions\airemax_opt\real_bench\sources\tobu_colors.wav",
+     "cache": "shared", "note": "真实歌曲：Tobu - Colors（电子器乐，4:39）"},
+]
+
 
 # ----------------------------------------------------------------------------- WAV I/O
 def read_wav_bytes(data: bytes):
@@ -439,6 +454,8 @@ def render_case_previews(case, cdir: Path, plan: dict, log_path: Path):
             "case": case["id"], "index": i + 1, "name": s.get("name", ""), "type": typ,
             "startBar": s.get("startBar", 0), "lengthBars": s.get("lengthBars", 0),
             "sourceStartBar": s.get("sourceStartBar", 0),
+            "altSourceStartBar": s.get("altSourceStartBar", -1),
+            "drop2DiffLayers": s.get("drop2DiffLayers", 0),
             "startSec": round(start_sec, 2), "lengthSec": round(length_sec, 2),
             "lufs": round(float(q.get("lufs", 0.0)), 2),
             "targetLufs": round(float(q.get("targetLufs", 0.0)), 2),
@@ -514,11 +531,14 @@ SUMMARY_COLS = ["case", "note", "source", "exitCode", "wallSec", "cpuTotalSec", 
                 "structureConfidence", "conservativeMode", "phraseStep", "keyName", "keyConfidence",
                 "gridStability", "gridDriftMs", "downbeatRotation", "reassignedSections", "candidateEvals",
                 "vocalCutSafe", "vocalCutChecked", "reassignmentDetail",
+                "candidatePlans", "selectedPlanIndex", "selectedPlanScore", "drop2DiffLayers", "drop2AltSourceBar",
+                "drop2AltLayers", "vocalBreath", "vocalBreathSafe", "vocalBreathRepair", "candidateScores",
                 "dropGrooveLu", "dropEtherealLu", "maxSectionLoudnessDeviation", "maxBoundaryStepRatio",
                 "maxVocalJumpDb", "vocalBurstCount", "boundaryClickCount", "clipSamples", "phraseCount",
                 "previewPeakDb", "previewRmsDb", "previewMatch", "projectFile", "planFile", "logFile"]
 
-SECTION_COLS = ["case", "index", "name", "type", "startBar", "lengthBars", "sourceStartBar", "startSec", "lengthSec",
+SECTION_COLS = ["case", "index", "name", "type", "startBar", "lengthBars", "sourceStartBar", "altSourceStartBar",
+                "drop2DiffLayers", "startSec", "lengthSec",
                 "lufs", "targetLufs", "peakDb", "crestDb", "centroidHz", "lowRatioPct", "stereoWidth", "tailRmsDb",
                 "boundaryJumpDb", "boundaryStepRatio", "clipSamples", "remixWav", "sourceWav"]
 
@@ -577,19 +597,26 @@ def main():
     ap.add_argument("--out", default=r"D:\ShengLanNative\automation\auditions\dj_remix")
     ap.add_argument("--cache", default="")
     ap.add_argument("--only", default="")
+    ap.add_argument("--suite", choices=["default", "real"], default="default")
+    ap.add_argument("--cases-json", default="")
     ap.add_argument("--reuse", action="store_true")
     ap.add_argument("--no-gpu-sampling", action="store_true")
     ap.add_argument("--render", action="store_true")
     ap.add_argument("--parse-only", action="store_true")
     args = ap.parse_args()
 
-    exe = Path(args.exe)
-    out_root = Path(args.out)
+    # 统一转绝对路径：run_case 的 cwd=cdir，若 out/cache 传相对路径，job.json 中路径会在子目录里解析失败。
+    exe = Path(args.exe).resolve()
+    out_root = Path(args.out).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
-    cache_dir = Path(args.cache) if args.cache else out_root / "cache"
+    cache_dir = (Path(args.cache) if args.cache else out_root / "cache").resolve()
     cache_dir.mkdir(parents=True, exist_ok=True)
 
-    cases = DEFAULT_CASES
+    if args.cases_json:
+        base_cases = json.loads(Path(args.cases_json).read_text(encoding="utf-8"))
+    else:
+        base_cases = REAL_CASES if args.suite == "real" else DEFAULT_CASES
+    cases = base_cases
     if args.only:
         ids = set(x.strip() for x in args.only.split(",") if x.strip())
         cases = [c for c in cases if c["id"] in ids]
@@ -603,7 +630,7 @@ def main():
     summary_rows = []
     section_rows = []
     step_rows = []
-    for c in DEFAULT_CASES:
+    for c in base_cases:
         cdir = out_root / "cases" / c["id"]
         result_file = cdir / "result.json"
         if not result_file.exists():
@@ -680,6 +707,17 @@ def main():
         row["vocalCutSafe"] = arrangement.get("vocalCutSafe", 0)
         row["vocalCutChecked"] = arrangement.get("vocalCutChecked", 0)
         row["reassignmentDetail"] = arrangement.get("reassignmentDetail", "")
+        row["candidatePlans"] = arrangement.get("candidatePlans", 1)
+        row["selectedPlanIndex"] = arrangement.get("selectedPlanIndex", 0)
+        row["selectedPlanScore"] = round(float(arrangement.get("selectedPlanScore", 0.0)), 2)
+        row["drop2DiffLayers"] = arrangement.get("drop2DiffLayers", 0)
+        row["drop2AltSourceBar"] = arrangement.get("drop2AltSourceBar", -1)
+        row["drop2AltLayers"] = arrangement.get("drop2AltLayers", "")
+        row["candidateScores"] = arrangement.get("candidateScores", "")
+        vb = plan.get("vocalBreath", {}) or {}
+        row["vocalBreath"] = vb.get("boundarySmoothCount", 0)
+        row["vocalBreathSafe"] = vb.get("breathSafeCount", 0)
+        row["vocalBreathRepair"] = vb.get("repairCount", 0)
         if args.render:
             try:
                 out = render_case_previews(c, cdir, plan, Path(res.get("logFile", "")))

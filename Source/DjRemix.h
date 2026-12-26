@@ -46,6 +46,9 @@ namespace sl
         int startBar = 0;         // 在 Remix 时间线中的起始小节（4/4）
         int lengthBars = 4;
         int sourceStartBar = 0;   // 在原曲中的起始小节（4/4）
+        int altSourceStartBar = -1; // Drop2 备选分层源小节（人声/伴奏；-1 表示未启用）
+        int drop2DiffLayers = 0;    // Drop2 相对 Drop1 不同的素材层数（0..4）
+        juce::String drop2AltLayers; // Drop2 分层差异说明
         double startBeats = 0.0;
         double lengthBeats = 16.0;
     };
