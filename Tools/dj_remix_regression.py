@@ -510,6 +510,10 @@ SUMMARY_COLS = ["case", "note", "source", "exitCode", "wallSec", "cpuTotalSec", 
                 "rhythmStrong", "drumsRewritten", "drumMode", "mixPeakDb", "mixRmsDb", "mixLufs",
                 "compMaxGrDb", "limMaxGrDb", "sidechainDepthDb", "qualityScore", "verdict",
                 "loudnessScore", "dynamicsScore", "peakScore", "transitionScore", "structureScore", "hookScore",
+                "mixScore", "musicScore", "sourceDiversityScore", "vocalCutScore", "duplicateSourceRatio",
+                "structureConfidence", "conservativeMode", "phraseStep", "keyName", "keyConfidence",
+                "gridStability", "gridDriftMs", "downbeatRotation", "reassignedSections", "candidateEvals",
+                "vocalCutSafe", "vocalCutChecked", "reassignmentDetail",
                 "dropGrooveLu", "dropEtherealLu", "maxSectionLoudnessDeviation", "maxBoundaryStepRatio",
                 "maxVocalJumpDb", "vocalBurstCount", "boundaryClickCount", "clipSamples", "phraseCount",
                 "previewPeakDb", "previewRmsDb", "previewMatch", "projectFile", "planFile", "logFile"]
@@ -648,6 +652,8 @@ def main():
             "transitionScore": round(float(q.get("transitionScore", 0.0)), 1),
             "structureScore": round(float(q.get("structureScore", 0.0)), 1),
             "hookScore": round(float(q.get("hookScore", 0.0)), 1),
+            "mixScore": round(float(q.get("mixScore", 0.0)), 2),
+            "musicScore": round(float(q.get("musicScore", 0.0)), 2),
             "dropGrooveLu": round(float(q.get("dropGrooveLu", 0.0)), 2),
             "dropEtherealLu": round(float(q.get("dropEtherealLu", 0.0)), 2),
             "maxSectionLoudnessDeviation": round(float(q.get("maxSectionLoudnessDeviation", 0.0)), 2),
@@ -657,6 +663,23 @@ def main():
             "clipSamples": q.get("totalClipSamples", 0), "phraseCount": q.get("phraseCount", 0),
             "projectFile": res.get("projectFile", ""), "planFile": str(plan_path), "logFile": res.get("logFile", ""),
         }
+        arrangement = plan.get("arrangement", {}) or {}
+        row["sourceDiversityScore"] = round(float(arrangement.get("sourceDiversityScore", q.get("sourceDiversityScore", 0.0))), 1)
+        row["vocalCutScore"] = round(float(q.get("vocalCutScore", float(arrangement.get("vocalCutScore", 0.0)) * 100.0)), 1)
+        row["duplicateSourceRatio"] = round(float(arrangement.get("duplicateSourceRatio", q.get("duplicateSourceRatio", 0.0))), 3)
+        row["structureConfidence"] = round(float(plan.get("structureConfidence", q.get("structureConfidence", 0.0))), 3)
+        row["conservativeMode"] = plan.get("conservativeMode", False)
+        row["phraseStep"] = plan.get("phraseStep", "")
+        row["keyName"] = plan.get("keyName", "")
+        row["keyConfidence"] = round(float(plan.get("keyConfidence", 0.0)), 3)
+        row["gridStability"] = round(float(plan.get("gridStability", 0.0)), 3)
+        row["gridDriftMs"] = round(float(plan.get("gridDriftMs", 0.0)), 1)
+        row["downbeatRotation"] = plan.get("downbeatRotation", 0)
+        row["reassignedSections"] = arrangement.get("reassignedSections", 0)
+        row["candidateEvals"] = arrangement.get("candidateEvaluations", 0)
+        row["vocalCutSafe"] = arrangement.get("vocalCutSafe", 0)
+        row["vocalCutChecked"] = arrangement.get("vocalCutChecked", 0)
+        row["reassignmentDetail"] = arrangement.get("reassignmentDetail", "")
         if args.render:
             try:
                 out = render_case_previews(c, cdir, plan, Path(res.get("logFile", "")))

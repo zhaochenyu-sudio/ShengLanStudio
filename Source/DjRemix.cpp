@@ -693,7 +693,22 @@ namespace
         std::vector<float> barRms;      // 归一化
         std::vector<float> barOnset;    // 归一化
         double onsetHopSec = 0.0;
+        // 2.9.2：小节和声/调性与网格稳健度诊断
+        std::vector<std::array<float, 12>> barChroma;
+        int keyTonic = 0;
+        bool keyMajor = true;
+        float keyConfidence = 0.0f;
+        int downbeatRotation = 0;
+        double downbeatLowContrast = 0.0;
+        double gridDriftBeats = 0.0;
+        double gridStability = 1.0;
     };
+
+    static juce::String keyNameFor(int tonic, bool major)
+    {
+        static const char* names[12] = { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" };
+        return juce::String(names[juce::jlimit(0, 11, tonic)]) + (major ? " 大调" : " 小调");
+    }
 
     static void doBeatAnalysis(const juce::AudioBuffer<float>& stereo, double sr, BeatAnalysis& out)
     {
@@ -711,6 +726,8 @@ namespace
         std::vector<float> odf((size_t)juce::jmax(1, frames), 0.0f), lowOdf((size_t)juce::jmax(1, frames), 0.0f);
         std::vector<float> fftData((size_t)fftSize * 2, 0.0f);
         std::vector<float> prevMag((size_t)half + 1, 0.0f);
+        std::vector<std::array<float, 12>> frameChroma((size_t)juce::jmax(1, frames));
+        for (auto& c : frameChroma) c.fill(0.0f);
         const float* monoPtr = mono.getReadPointer(0);
         for (int f = 0; f < frames; ++f)
         {
@@ -720,14 +737,29 @@ namespace
             fft.performFrequencyOnlyForwardTransform(fftData.data());
             float flux = 0.0f, lowFlux = 0.0f;
             const int maxBin = juce::jmin(220, half);
+            std::array<float, 12> chroma {};
             for (int b = 2; b < maxBin; ++b)
             {
-                const float mag = std::log1p(juce::jmax(0.0f, fftData[(size_t)b]));
+                const float rawMag = juce::jmax(0.0f, fftData[(size_t)b]);
+                const float mag = std::log1p(rawMag);
                 const float d = juce::jmax(0.0f, mag - prevMag[(size_t)b]);
                 flux += d * (b < 26 ? 1.25f : 1.0f);
                 if (b < 26) lowFlux += d;
                 prevMag[(size_t)b] = mag;
+                const double freq = (double)b * sr / (double)fftSize;
+                if (freq >= 70.0 && freq <= 4000.0)
+                {
+                    const double midi = 69.0 + 12.0 * std::log2(freq / 440.0);
+                    int pc = (int)std::llround(midi) % 12;
+                    if (pc < 0) pc += 12;
+                    chroma[(size_t)pc] += std::sqrt(rawMag);
+                }
             }
+            double cn = 0.0;
+            for (float x : chroma) cn += (double)x * x;
+            cn = std::sqrt(cn);
+            if (cn > 1.0e-9) for (auto& x : chroma) x = (float)(x / cn);
+            frameChroma[(size_t)f] = chroma;
             odf[(size_t)f] = flux;
             lowOdf[(size_t)f] = lowFlux;
         }
@@ -904,33 +936,166 @@ namespace
         out.beat0Sec = beatOffsetSec;
         if (out.beat0Sec > out.beatSec * 0.80) out.beat0Sec -= out.beatSec; // 靠近循环末尾说明其实在下一拍附近
 
-        const double usable = out.durationSec - out.beat0Sec;
-        out.nBars = usable > 0.0 ? (int)std::floor(usable / (4.0 * out.beatSec) + 0.02) : 0;
-        out.barEnergy.assign((size_t)juce::jmax(0, out.nBars), 0.0f);
-        out.barRms.assign((size_t)juce::jmax(0, out.nBars), 0.0f);
-        out.barOnset.assign((size_t)juce::jmax(0, out.nBars), 0.0f);
-        std::vector<float> rmsRaw((size_t)juce::jmax(0, out.nBars), 0.0f), onsetRaw((size_t)juce::jmax(0, out.nBars), 0.0f);
-        float maxRms = 1.0e-9f, maxOnset = 1.0e-9f;
-        for (int b = 0; b < out.nBars; ++b)
+        // 2.9.2：首拍（downbeat）相位校验——用低频重音（底鼓）在 4 个拍相位中找强拍；
+        // 只有对比度足够明显（>15%）才旋转，避免四踩/环境音乐因微小差异误判。
         {
-            const double t0 = out.beat0Sec + (double)b * 4.0 * out.beatSec;
-            const double t1 = t0 + 4.0 * out.beatSec;
-            const int s0 = juce::jlimit(0, total, (int)std::llround(t0 * sr));
-            const int s1 = juce::jlimit(0, total, (int)std::llround(t1 * sr));
-            const float r = rangeRms(stereo, s0, s1 - s0);
-            const int f0 = juce::jlimit(0, frames, (int)std::floor(t0 / frameSec));
-            const int f1 = juce::jlimit(0, frames, (int)std::ceil(t1 / frameSec));
-            double osum = 0.0; int ocnt = 0;
-            for (int f = f0; f < f1; ++f) { osum += odfNorm[(size_t)f]; ++ocnt; }
-            const float o = ocnt > 0 ? (float)(osum / (double)ocnt) : 0.0f;
-            rmsRaw[(size_t)b] = r; onsetRaw[(size_t)b] = o;
-            maxRms = juce::jmax(maxRms, r); maxOnset = juce::jmax(maxOnset, o);
+            auto accentAt = [&](double framePos) -> double
+            {
+                double best = 0.0;
+                const int c = (int)std::floor(framePos);
+                for (int d = -2; d <= 2; ++d)
+                {
+                    const double fp = (double)(c + d);
+                    best = juce::jmax(best, 0.80 * (double)odfLowAt(fp) + 0.20 * (double)odfAt(fp));
+                }
+                return best;
+            };
+            double acc[4] = { 0.0, 0.0, 0.0, 0.0 };
+            int cnt = 0;
+            for (int b = 0; ; ++b)
+            {
+                const double tBar = out.beat0Sec + (double)b * 4.0 * out.beatSec;
+                if (tBar + 4.0 * out.beatSec > out.durationSec - 0.05) break;
+                for (int k = 0; k < 4; ++k)
+                {
+                    const double t = out.beat0Sec + (double)(b * 4 + k) * out.beatSec;
+                    acc[k] += accentAt(t / frameSec);
+                }
+                ++cnt;
+            }
+            int bestK = 0;
+            for (int k = 1; k < 4; ++k) if (acc[k] > acc[bestK]) bestK = k;
+            const double otherAvg = bestK == 0
+                ? (acc[1] + acc[2] + acc[3]) / 3.0
+                : (acc[0] + acc[1] + acc[2] + acc[3] - acc[bestK]) / 3.0;
+            out.downbeatLowContrast = cnt > 0 && otherAvg > 1.0e-9 ? acc[bestK] / otherAvg : 1.0;
+            // 低置信度曲目（节拍本身不稳）不做首拍旋转，避免把原本更贴合重音的相位转错
+            if (cnt >= 2 && out.confidence >= 0.70f && bestK != 0 && acc[bestK] > acc[0] * 1.15 && acc[bestK] > otherAvg * 1.20)
+            {
+                const double shifted = out.beat0Sec + (double)bestK * out.beatSec;
+                const int nbAfter = (out.durationSec - shifted) > 0.0 ? (int)std::floor((out.durationSec - shifted) / (4.0 * out.beatSec) + 0.02) : 0;
+                if (nbAfter >= 4)
+                {
+                    out.beat0Sec = shifted;
+                    out.downbeatRotation = bestK;
+                }
+            }
         }
-        for (int b = 0; b < out.nBars; ++b)
+        // 2.9.2：全局网格漂移抽检（每 8 小节寻找局部最佳相位偏移，超过 0.35 拍视为不稳）
         {
-            out.barRms[(size_t)b] = rmsRaw[(size_t)b] / maxRms;
-            out.barOnset[(size_t)b] = onsetRaw[(size_t)b] / maxOnset;
-            out.barEnergy[(size_t)b] = 0.64f * out.barRms[(size_t)b] + 0.36f * out.barOnset[(size_t)b];
+            const int probeBars = (int)std::floor((out.durationSec - out.beat0Sec) / (4.0 * out.beatSec) + 0.02);
+            double maxDev = 0.0;
+            for (int b0 = 0; b0 + 8 <= probeBars; b0 += 8)
+            {
+                double bestSc = -1.0e300, bestSh = 0.0;
+                for (int si = -5; si <= 5; ++si)
+                {
+                    const double sh = (double)si * 0.05;
+                    double sum = 0.0; int c = 0;
+                    for (int b = b0; b < b0 + 8; ++b)
+                        for (int k = 0; k < 4; ++k)
+                        {
+                            const double t = out.beat0Sec + ((double)(b * 4 + k) + sh) * out.beatSec;
+                            const double fp = t / frameSec;
+                            const double e = 0.80 * (double)odfLowAt(fp) + 0.20 * (double)odfAt(fp);
+                            sum += e; ++c;
+                        }
+                    const double sc = c > 0 ? sum / (double)c : 0.0;
+                    if (sc > bestSc) { bestSc = sc; bestSh = sh; }
+                }
+                maxDev = juce::jmax(maxDev, std::abs(bestSh));
+            }
+            out.gridDriftBeats = maxDev;
+            out.gridStability = juce::jlimit(0.0, 1.0, 1.0 - maxDev / 0.35);
+            if (maxDev > 0.10)
+                out.confidence = (float)juce::jlimit(0.05, 0.99, (double)out.confidence * (0.80 + 0.20 * out.gridStability));
+        }
+
+        auto rebuildBars = [&]()
+        {
+            const double usable = out.durationSec - out.beat0Sec;
+            out.nBars = usable > 0.0 ? (int)std::floor(usable / (4.0 * out.beatSec) + 0.02) : 0;
+            out.barEnergy.assign((size_t)juce::jmax(0, out.nBars), 0.0f);
+            out.barRms.assign((size_t)juce::jmax(0, out.nBars), 0.0f);
+            out.barOnset.assign((size_t)juce::jmax(0, out.nBars), 0.0f);
+            out.barChroma.assign((size_t)juce::jmax(0, out.nBars), {});
+            std::vector<float> rmsRaw((size_t)juce::jmax(0, out.nBars), 0.0f), onsetRaw((size_t)juce::jmax(0, out.nBars), 0.0f);
+            float maxRms = 1.0e-9f, maxOnset = 1.0e-9f;
+            for (int b = 0; b < out.nBars; ++b)
+            {
+                const double t0 = out.beat0Sec + (double)b * 4.0 * out.beatSec;
+                const double t1 = t0 + 4.0 * out.beatSec;
+                const int s0 = juce::jlimit(0, total, (int)std::llround(t0 * sr));
+                const int s1 = juce::jlimit(0, total, (int)std::llround(t1 * sr));
+                const float r = rangeRms(stereo, s0, s1 - s0);
+                const int f0 = juce::jlimit(0, frames, (int)std::floor(t0 / frameSec));
+                const int f1 = juce::jlimit(0, frames, (int)std::ceil(t1 / frameSec));
+                double osum = 0.0; int ocnt = 0;
+                for (int f = f0; f < f1; ++f) { osum += odfNorm[(size_t)f]; ++ocnt; }
+                const float o = ocnt > 0 ? (float)(osum / (double)ocnt) : 0.0f;
+                rmsRaw[(size_t)b] = r; onsetRaw[(size_t)b] = o;
+                maxRms = juce::jmax(maxRms, r); maxOnset = juce::jmax(maxOnset, o);
+                std::array<double, 12> ch { };
+                const int cf0 = juce::jlimit(0, frames - 1, f0), cf1 = juce::jlimit(1, frames, juce::jmax(f1, f0 + 1));
+                for (int f = cf0; f < cf1; ++f)
+                    for (int pc = 0; pc < 12; ++pc) ch[(size_t)pc] += (double)frameChroma[(size_t)f][(size_t)pc];
+                double n = 0.0;
+                for (double x : ch) n += x * x;
+                n = std::sqrt(n);
+                if (n > 1.0e-9) for (int pc = 0; pc < 12; ++pc) out.barChroma[(size_t)b][(size_t)pc] = (float)(ch[(size_t)pc] / n);
+            }
+            for (int b = 0; b < out.nBars; ++b)
+            {
+                out.barRms[(size_t)b] = rmsRaw[(size_t)b] / maxRms;
+                out.barOnset[(size_t)b] = onsetRaw[(size_t)b] / maxOnset;
+                out.barEnergy[(size_t)b] = 0.64f * out.barRms[(size_t)b] + 0.36f * out.barOnset[(size_t)b];
+            }
+        };
+        rebuildBars();
+
+        // 2.9.2：调性估计（Krumhansl-Kessler 大/小调模板 + 全曲小节 Chroma 加权）
+        if (out.nBars > 0)
+        {
+            std::array<double, 12> global {};
+            for (int b = 0; b < out.nBars; ++b)
+            {
+                const double w = 0.25 + (double)out.barRms[(size_t)b];
+                for (int pc = 0; pc < 12; ++pc) global[(size_t)pc] += (double)out.barChroma[(size_t)b][(size_t)pc] * w;
+            }
+            double gn = 0.0;
+            for (double x : global) gn += x * x;
+            gn = std::sqrt(gn);
+            if (gn > 1.0e-9) for (auto& x : global) x /= gn;
+            static const double kMajorProfile[12] = { 6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88 };
+            static const double kMinorProfile[12] = { 6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17 };
+            auto corrWith = [&](const double* prof, int tonic) -> double
+            {
+                double xm = 0.0, ym = 0.0;
+                for (int i = 0; i < 12; ++i) { xm += global[(size_t)i]; ym += prof[i]; }
+                xm /= 12.0; ym /= 12.0;
+                double num = 0.0, dx = 0.0, dy = 0.0;
+                for (int i = 0; i < 12; ++i)
+                {
+                    const double x = global[(size_t)((tonic + i) % 12)] - xm;
+                    const double y = prof[i] - ym;
+                    num += x * y; dx += x * x; dy += y * y;
+                }
+                return num / (std::sqrt(dx * dy) + 1.0e-9);
+            };
+            double bestCorr = -2.0, secondCorr = -2.0;
+            int bestTonic = 0; bool bestMajor = true;
+            for (int tonic = 0; tonic < 12; ++tonic)
+            {
+                for (int mi = 0; mi < 2; ++mi)
+                {
+                    const double c = corrWith(mi == 0 ? kMajorProfile : kMinorProfile, tonic);
+                    if (c > bestCorr) { secondCorr = bestCorr; bestCorr = c; bestTonic = tonic; bestMajor = (mi == 0); }
+                    else if (c > secondCorr) secondCorr = c;
+                }
+            }
+            out.keyTonic = bestTonic;
+            out.keyMajor = bestMajor;
+            out.keyConfidence = (float)juce::jlimit(0.0, 1.0, (bestCorr - secondCorr) * 4.0 + juce::jmax(0.0, bestCorr) * 0.35);
         }
     }
 
@@ -1632,21 +1797,26 @@ namespace
         applySectionLoudnessTargets(true);
         mixDownTracks(tr, mixL, mixR, N);
 
-        // 限幅器：64 采样块 + 2 块前视 + 100ms 释放
+        // 限幅器：64 采样块 + 2 块前视 + 100ms 释放（封装为可复用 pass，供限幅后响度回补再限幅）
         const int block = 64;
         const int nb = (N + block - 1) / block;
         std::vector<float> reqBlock((size_t)nb, 1.0f);
-        for (int n = 0; n < N; ++n)
-        {
-            const int b = n / block;
-            const float l = mixL[(size_t)n];
-            const float r = mixR[(size_t)n];
-            const float peak = juce::jmax(std::abs(l), std::abs(r));
-            if (peak > limiterCeiling)
-                reqBlock[(size_t)b] = juce::jmin(reqBlock[(size_t)b], limiterCeiling / peak);
-        }
         std::vector<float> limBlock((size_t)nb, 1.0f);
+        float totalLimDb = 0.0f;
+        auto runLimiterPass = [&]() -> float
         {
+            mixDownTracks(tr, mixL, mixR, N);
+            std::fill(reqBlock.begin(), reqBlock.end(), 1.0f);
+            for (int n = 0; n < N; ++n)
+            {
+                const int b = n / block;
+                const float l = mixL[(size_t)n];
+                const float r = mixR[(size_t)n];
+                const float peak = juce::jmax(std::abs(l), std::abs(r));
+                if (peak > limiterCeiling)
+                    reqBlock[(size_t)b] = juce::jmin(reqBlock[(size_t)b], limiterCeiling / peak);
+            }
+            std::fill(limBlock.begin(), limBlock.end(), 1.0f);
             const float release = (float)(1.0 - std::exp(-(double)block / (0.10 * sr)));
             float cur = 1.0f, minG = 1.0f;
             for (int b = 0; b < nb; ++b)
@@ -1659,20 +1829,22 @@ namespace
                 limBlock[(size_t)b] = cur;
                 minG = juce::jmin(minG, cur);
             }
-            mr.limMaxGrDb = gainToDb(minG);
-        }
-        // 把限幅增益应用到所有分轨（参考轨除外）
-        for (int i = 1; i < kTrackCount; ++i)
-        {
-            auto& buf = tr[(size_t)i].buf;
-            const int bn = juce::jmin(N, buf.getNumSamples());
-            for (int ch = 0; ch < buf.getNumChannels(); ++ch)
+            // 把限幅增益应用到所有分轨（参考轨除外）
+            for (int i = 1; i < kTrackCount; ++i)
             {
-                float* p = buf.getWritePointer(ch);
-                for (int n = 0; n < bn; ++n)
-                    p[n] *= limBlock[(size_t)juce::jmin(nb - 1, n / block)];
+                auto& buf = tr[(size_t)i].buf;
+                const int bn = juce::jmin(N, buf.getNumSamples());
+                for (int ch = 0; ch < buf.getNumChannels(); ++ch)
+                {
+                    float* p = buf.getWritePointer(ch);
+                    for (int n = 0; n < bn; ++n)
+                        p[n] *= limBlock[(size_t)juce::jmin(nb - 1, n / block)];
+                }
             }
-        }
+            return gainToDb(minG);
+        };
+        totalLimDb += runLimiterPass();
+        mr.limMaxGrDb = totalLimDb;
 
         // 最终安全修剪与指标
         mixDownTracks(tr, mixL, mixR, N);
@@ -1780,6 +1952,120 @@ namespace
                 ++mr.vocalBoundarySmoothCount;
             }
         }
+        // 2.9.2：Build→Drop 等大电平跳变边界的全混软起音（只衰减、不提升，不引入新削波）。
+        // 先测边界前后 200ms 全混 RMS，若跳变 >7.2dB，用 160ms smoothStep 把下一段入口柔化到约 6.8dB。
+        {
+            auto dbVal = [](double x) { return 20.0 * std::log10(juce::jmax(1.0e-6, x)); };
+            const int vwAll = (int)std::llround(0.20 * sr);
+            for (size_t pi = 1; pi < ranges.size(); ++pi)
+            {
+                if (ranges[pi].type != "drop") continue;
+                const int s0 = juce::jlimit(0, N, ranges[pi].startSample);
+                const int vw = juce::jmin(vwAll, juce::jmin(s0, N - s0));
+                if (vw <= 16) continue;
+                auto rmsMix = [&](bool withGain, float g0, int ramp) -> double
+                {
+                    double sum = 0.0; int cnt = 0;
+                    const int a = withGain ? s0 : s0 - vw;
+                    const int b = withGain ? s0 + vw : s0;
+                    for (int n = a; n < b; ++n)
+                    {
+                        double g = 1.0;
+                        if (withGain && n >= s0)
+                        {
+                            const int k = n - s0;
+                            if (k < ramp) g = (double)(g0 + (1.0f - g0) * smoothStep((float)k / (float)juce::jmax(1, ramp - 1)));
+                        }
+                        const double l = (double)mixL[(size_t)n] * g, r = (double)mixR[(size_t)n] * g;
+                        sum += l * l + r * r; cnt += 2;
+                    }
+                    return cnt > 0 ? std::sqrt(sum / (double)cnt) : 0.0;
+                };
+                const double rOld = rmsMix(false, 1.0f, 0);
+                const double rNew0 = rmsMix(true, 1.0f, (int)std::llround(0.16 * sr));
+                if (rOld <= 1.0e-3 || rNew0 <= 1.4e-3) continue;
+                const double jumpDb = dbVal(rNew0) - dbVal(rOld);
+                if (jumpDb <= 7.2) continue;
+                const int ramp = juce::jlimit(1, N - s0, (int)std::llround(0.16 * sr));
+                const double targetNew = rOld * std::pow(10.0, 6.8 / 20.0);
+                double lo = 0.0, hi = 32.0;
+                for (int it = 0; it < 24; ++it)
+                {
+                    const double mid = 0.5 * (lo + hi);
+                    const float g0 = (float)std::pow(10.0, -mid / 20.0);
+                    if (rmsMix(true, g0, ramp) > targetNew) lo = mid; else hi = mid;
+                }
+                const float g0 = (float)std::pow(10.0, -0.5 * (lo + hi) / 20.0);
+                for (int i = 1; i < kTrackCount; ++i)
+                {
+                    auto& buf = tr[(size_t)i].buf;
+                    const int bn = juce::jmin(N, buf.getNumSamples());
+                    const int len = juce::jmin(ramp, bn - s0);
+                    for (int ch = 0; ch < buf.getNumChannels(); ++ch)
+                    {
+                        float* ptr = buf.getWritePointer(ch) + s0;
+                        for (int k = 0; k < len; ++k)
+                        {
+                            const float t = (float)k / (float)juce::jmax(1, ramp - 1);
+                            ptr[k] *= g0 + (1.0f - g0) * smoothStep(t);
+                        }
+                    }
+                }
+                mixDownTracks(tr, mixL, mixR, N);
+            }
+        }
+        // 2.9.2：限幅后分段响度回补——限幅器会吃掉 0.5–1.5 LU 的段落响度（尤其 Drop 重瞬态），
+        // 在限幅后按目标做 ±1.5 dB 内的平滑回补，再跑一遍峰值限幅，目标让 Drop 落在 ±0.5 LU 内。
+        for (int iter = 0; iter < 2; ++iter)
+        {
+            std::vector<float> corrDb((size_t)N, 0.0f);
+            bool any = false;
+            for (size_t ri = 0; ri < ranges.size(); ++ri)
+            {
+                const auto& rg = ranges[ri];
+                if (rg.type == "outro") continue;
+                const int s0 = juce::jlimit(0, N, rg.startSample);
+                const int s1 = juce::jlimit(0, N, rg.endSample);
+                const int len = s1 - s0;
+                if (len <= 0) continue;
+                const float curLufs = measureSectionLufs(tr, s0, len, sr);
+                if (curLufs < -70.0f) continue;
+                float tStart = -16.0f, tEnd = -16.0f;
+                targetForRange(rg, tStart, tEnd);
+                const float tAvg = 0.5f * (tStart + tEnd);
+                float delta = tAvg - curLufs;
+                if (std::abs(delta) < 0.22f) continue;
+                delta = juce::jlimit(-1.5f, 1.5f, delta);
+                for (int n = s0; n < s1; ++n) corrDb[(size_t)n] = delta;
+                any = true;
+            }
+            if (!any) break;
+            // 段落交界用 0.25s smoothStep 过渡，避免响度回补在边界造成增益台阶
+            for (size_t ri = 0; ri + 1 < ranges.size(); ++ri)
+            {
+                const int B = juce::jlimit(1, N - 1, ranges[ri].endSample);
+                const int w = (int)std::llround(0.25 * sr);
+                const int w0 = juce::jmax(0, B - w), w1 = juce::jmin(N, B + w);
+                const int W = w1 - w0;
+                if (W <= 2) continue;
+                const float gL = corrDb[(size_t)w0], gR = corrDb[(size_t)(w1 - 1)];
+                if (std::abs(gR - gL) < 0.01f) continue;
+                for (int k = 1; k < W - 1; ++k)
+                    corrDb[(size_t)(w0 + k)] = gL + (gR - gL) * smoothStep((float)k / (float)(W - 1));
+            }
+            for (int i = 1; i < kTrackCount; ++i)
+            {
+                auto& buf = tr[(size_t)i].buf;
+                const int bn = juce::jmin(N, buf.getNumSamples());
+                for (int ch = 0; ch < buf.getNumChannels(); ++ch)
+                {
+                    float* p = buf.getWritePointer(ch);
+                    for (int n = 0; n < bn; ++n) p[n] *= dbToGain(corrDb[(size_t)n]);
+                }
+            }
+            totalLimDb += runLimiterPass();
+            mr.limMaxGrDb = totalLimDb;
+        }
         mixDownTracks(tr, mixL, mixR, N);
         peak = 0.0f; sumSq = 0.0;
         for (int n = 0; n < N; ++n)
@@ -1817,10 +2103,17 @@ namespace
             int startBar = 0, lenBars = 4;
             juce::String label;
             double energy = 0.0, vocal = 0.0, drums = 0.0, novelty = 0.0;
+            double chromaNovelty = 0.0;
+            juce::String keyHint;
         };
         std::vector<PhraseInfo> phrases;
         int phraseBars = 4, phraseOffset = 0;
         double beatGridConfidence = 0.0, downbeatStrength = 0.0, barPhaseConfidence = 0.0;
+        juce::String keyName;
+        double keyConfidence = 0.0;
+        double chromaDiversity = 0.0;       // 全曲乐句间 chroma 平均差异（0..1）
+        double structureConfidence = 0.0;   // 结构综合置信度（用于低置信度保守编排）
+        bool conservativeMode = false;
         int chorus1Start = 0, chorus1Len = 4;
         int chorus2Start = 0; bool chorus2Reused = true; double chorusSimilarity = 0.0;
         double chorus1Energy = 0.0, chorus1Vocal = 0.0, chorus2Energy = 0.0, chorus2Vocal = 0.0;
@@ -1839,6 +2132,11 @@ namespace
             o->setProperty("beatGridConfidence", beatGridConfidence);
             o->setProperty("downbeatStrength", downbeatStrength);
             o->setProperty("barPhaseConfidence", barPhaseConfidence);
+            o->setProperty("keyName", keyName);
+            o->setProperty("keyConfidence", keyConfidence);
+            o->setProperty("chromaDiversity", chromaDiversity);
+            o->setProperty("structureConfidence", structureConfidence);
+            o->setProperty("conservativeMode", conservativeMode);
             o->setProperty("chorus1Start", chorus1Start + 1);
             o->setProperty("chorus1LengthBars", chorus1Len);
             o->setProperty("chorus1Energy", chorus1Energy);
@@ -1866,6 +2164,8 @@ namespace
                 po->setProperty("vocal", p.vocal);
                 po->setProperty("drums", p.drums);
                 po->setProperty("novelty", p.novelty);
+                po->setProperty("chromaNovelty", p.chromaNovelty);
+                po->setProperty("keyHint", p.keyHint);
                 pa.add(juce::var(po));
             }
             o->setProperty("phrases", pa);
@@ -1893,11 +2193,14 @@ namespace
             len = juce::jmax(0, juce::jmin(stereo.getNumSamples() - s0, (int)std::llround(barDur * sr)));
         };
         auto overlapsBars = [](int a0, int alen, int b0, int blen) { return a0 < b0 + blen && b0 < a0 + alen; };
-        out.phraseBars = 4;
+        const int phraseStep = mainBars >= 8 ? 4 : 2; // 2.9.2：非长曲用 2 小节乐句网格，短素材提高选源多样性
+        out.phraseBars = phraseStep;
         out.chorus1Len = juce::jmin(mainBars, nBars);
         out.introBars = mainBars;
         out.outroStart = juce::jmax(0, nBars - mainBars);
         out.build1Start = juce::jlimit(0, juce::jmax(0, nBars - buildBars), out.chorus1Start - buildBars);
+        out.keyName = keyNameFor(a.keyTonic, a.keyMajor);
+        out.keyConfidence = (double)a.keyConfidence;
 
         // 1) 小节级分轨特征（0..1 归一化）
         auto stemBarNorm = [&](const juce::AudioBuffer<float>* stem)
@@ -1955,6 +2258,38 @@ namespace
             for (int d = 0; d < 6; ++d) { dot += x[(size_t)d] * y[(size_t)d]; nx += x[(size_t)d] * x[(size_t)d]; ny += y[(size_t)d] * y[(size_t)d]; }
             return dot / (std::sqrt(nx * ny) + 1.0e-9);
         };
+        auto cosSim12 = [](const std::array<double, 12>& x, const std::array<double, 12>& y)
+        {
+            double dot = 0.0, nx = 0.0, ny = 0.0;
+            for (int d = 0; d < 12; ++d) { dot += x[(size_t)d] * y[(size_t)d]; nx += x[(size_t)d] * x[(size_t)d]; ny += y[(size_t)d] * y[(size_t)d]; }
+            return dot / (std::sqrt(nx * ny) + 1.0e-9);
+        };
+        auto meanChroma = [&](int start, int len) -> std::array<double, 12>
+        {
+            std::array<double, 12> m { };
+            int cnt = 0;
+            if (a.barChroma.size() >= (size_t)nBars)
+            {
+                for (int b = juce::jmax(0, start); b < juce::jmin(nBars, start + len); ++b)
+                {
+                    for (int pc = 0; pc < 12; ++pc) m[(size_t)pc] += (double)a.barChroma[(size_t)b][(size_t)pc];
+                    ++cnt;
+                }
+            }
+            double n = 0.0;
+            for (double x : m) n += x * x;
+            n = std::sqrt(n);
+            if (n > 1.0e-9) for (auto& x : m) x /= n;
+            (void)cnt;
+            return m;
+        };
+        // 2.9.2：和弦/调性兼容度（Chroma 余弦）与综合窗口相似度
+        auto simWindows = [&](int s1, int s2, int len) -> double
+        {
+            const double f = cosSim(meanFeat(s1, len), meanFeat(s2, len));
+            const double c = cosSim12(meanChroma(s1, len), meanChroma(s2, len));
+            return 0.72 * f + 0.28 * c;
+        };
 
         // 2) 首拍 / 小节相位置信度（鼓组每拍 RMS 的首拍重音一致性）
         {
@@ -1988,9 +2323,11 @@ namespace
         auto boundaryScore = [&](int b)
         {
             if (b <= 0 || b >= nBars) return 0.0;
-            const int lLen = juce::jmin(4, b), rLen = juce::jmin(4, nBars - b);
+            const int lLen = juce::jmin(phraseStep, b), rLen = juce::jmin(phraseStep, nBars - b);
             const auto lf = meanFeat(b - lLen, lLen), rf = meanFeat(b, rLen);
-            const double simNov = 1.0 - cosSim(lf, rf);
+            const double featNov = 1.0 - cosSim(lf, rf);
+            const double chromaNov = 1.0 - cosSim12(meanChroma(b - lLen, lLen), meanChroma(b, rLen));
+            const double simNov = 0.72 * featNov + 0.28 * chromaNov;
             const double eJump = std::abs(windowMean(energyBar, b, rLen) - windowMean(energyBar, b - lLen, lLen));
             return simNov + 0.6 * eJump;
         };
@@ -1998,19 +2335,19 @@ namespace
         if (nBars >= 12)
         {
             double bestOffScore = -1.0;
-            for (int off = 0; off < 4; ++off)
+            for (int off = 0; off < phraseStep; ++off)
             {
                 double sc = 0.0; int cnt = 0;
-                for (int b = off + 4; b < nBars; b += 4) { sc += boundaryScore(b); ++cnt; }
+                for (int b = off + phraseStep; b < nBars; b += phraseStep) { sc += boundaryScore(b); ++cnt; }
                 if (cnt > 0) sc /= (double)cnt;
                 sc += (off == 0 ? 0.02 : 0.0);
                 if (sc > bestOffScore) { bestOffScore = sc; bestOffset = off; }
             }
         }
-        out.phraseOffset = juce::jlimit(0, 3, bestOffset);
+        out.phraseOffset = juce::jlimit(0, phraseStep - 1, bestOffset);
         std::vector<int> grid;
         if (out.phraseOffset > 0) grid.push_back(0);
-        for (int b = out.phraseOffset; b < nBars; b += 4) grid.push_back(b);
+        for (int b = out.phraseOffset; b < nBars; b += phraseStep) grid.push_back(b);
         if (grid.empty()) grid.push_back(0);
         std::sort(grid.begin(), grid.end());
         grid.erase(std::unique(grid.begin(), grid.end()), grid.end());
@@ -2044,15 +2381,15 @@ namespace
         int bestC2Start = out.chorus1Start; double bestC2Score = -1.0e9, bestSim = 0.0, bestC2Energy = 0.0;
         bool foundC2 = false;
         {
-            const auto c1Feat = meanFeat(out.chorus1Start, mainBars);
             for (int s : chorusCands)
             {
                 if (overlapsBars(s, mainBars, out.chorus1Start, mainBars)) continue;
                 if (overlapsBars(s, mainBars, out.build1Start, buildBars)) continue;
                 const double eAbs = windowMean(energyBar, s, mainBars);
                 if (eAbs < 0.82 * out.chorus1Energy) continue;
-                const double sim = cosSim(c1Feat, meanFeat(s, mainBars));
-                if (sim < 0.70) continue;
+                // 2.9.2：综合相似度 = 0.72 分轨特征 + 0.28 Chroma 和声轮廓，阈值 0.68
+                const double sim = simWindows(out.chorus1Start, s, mainBars);
+                if (sim < 0.68) continue;
                 const double v = hasVocals ? windowMean(vocalBar, s, mainBars) : 0.0;
                 double score = hasVocals ? (0.48 * (eAbs / juce::jmax(1.0e-9, out.chorus1Energy)) + 0.22 * v + 0.30 * sim)
                                                : (0.62 * (eAbs / juce::jmax(1.0e-9, out.chorus1Energy)) + 0.38 * sim);
@@ -2088,7 +2425,8 @@ namespace
                 const double dr = windowMean(drumBar, s, mainBars);
                 const double eScore = 1.0 - juce::jmin(1.0, std::abs(e - target) / juce::jmax(1.0e-9, target));
                 const bool inIntroOutro = overlapsBars(s, mainBars, 0, mainBars) || overlapsBars(s, mainBars, out.outroStart, mainBars);
-                double score = 0.52 * eScore + 0.36 * v + 0.12 * dr;
+                const double chordSim = cosSim12(meanChroma(s, mainBars), meanChroma(out.chorus1Start, mainBars));
+                double score = 0.50 * eScore + 0.34 * v + 0.10 * dr + 0.06 * chordSim;
                 if (inIntroOutro) score -= 0.35;
                 if (s + mainBars <= out.chorus1Start) score += 0.08;
                 if (hasVocals && v < 0.08) score -= 0.15;
@@ -2152,23 +2490,36 @@ namespace
             }
         }
 
-        // 8) 乐句标签与新颖度（供日志 / JSON 展示）
+        // 8) 乐句标签与新颖度（供日志 / JSON 展示，2.9.2：乐句长度跟随 phraseStep）
         {
             double prevEnergy = 0.0; bool first = true;
+            double diversitySum = 0.0; int diversityCnt = 0;
+            std::vector<std::array<double, 12>> phraseChromas;
             for (int s : grid)
             {
                 BarStructureAnalysis::PhraseInfo p;
                 p.startBar = s;
-                p.lenBars = juce::jmin(4, nBars - s);
+                p.lenBars = juce::jmin(phraseStep, nBars - s);
                 p.energy = windowMean(energyBar, s, p.lenBars);
                 p.vocal = hasVocals ? windowMean(vocalBar, s, p.lenBars) : 0.0;
                 p.drums = windowMean(drumBar, s, p.lenBars);
-                p.novelty = first ? 0.0 : (1.0 - cosSim(meanFeat(s - juce::jmin(4, s), juce::jmin(4, s)), meanFeat(s, p.lenBars)));
+                const int prevStart = juce::jmax(0, s - phraseStep);
+                const int prevLen = juce::jmin(phraseStep, s);
+                p.novelty = first ? 0.0 : (1.0 - cosSim(meanFeat(prevStart, prevLen), meanFeat(s, p.lenBars)));
+                p.chromaNovelty = first ? 0.0 : (1.0 - cosSim12(meanChroma(prevStart, prevLen), meanChroma(s, p.lenBars)));
+                p.keyHint = out.keyName;
+                const auto pcVec = meanChroma(s, p.lenBars);
+                for (const auto& prev : phraseChromas)
+                {
+                    diversitySum += juce::jmax(0.0, 1.0 - cosSim12(prev, pcVec));
+                    ++diversityCnt;
+                }
+                phraseChromas.push_back(pcVec);
                 const bool isChorus = overlapsBars(s, p.lenBars, out.chorus1Start, mainBars)
                     || (!out.chorus2Reused && overlapsBars(s, p.lenBars, out.chorus2Start, mainBars));
                 const bool isVerse = overlapsBars(s, p.lenBars, out.verseStart, mainBars);
                 const bool isBuild = overlapsBars(s, p.lenBars, out.build1Start, buildBars)
-                    || (!out.chorus2Reused && overlapsBars(s, p.lenBars, out.build2Start, buildBars));
+                    || (out.build2Start != out.build1Start && overlapsBars(s, p.lenBars, out.build2Start, buildBars));
                 const bool isBridge = overlapsBars(s, p.lenBars, out.bridgeStart, mainBars);
                 const bool isIntro = s < out.introBars;
                 const bool isOutro = overlapsBars(s, p.lenBars, out.outroStart, mainBars);
@@ -2182,6 +2533,16 @@ namespace
                 out.phrases.push_back(p);
                 prevEnergy = p.energy; first = false; (void)prevEnergy;
             }
+            out.chromaDiversity = diversityCnt > 0 ? juce::jlimit(0.0, 1.0, diversitySum / (double)diversityCnt) : 0.0;
+        }
+        // 2.9.2：结构综合置信度与低置信度保守编排开关
+        {
+            const double c2Score = out.chorus2Reused ? 0.30 : 1.0;
+            const double bridgeScore = out.bridgeRelaxed ? 0.45 : 1.0;
+            out.structureConfidence = juce::jlimit(0.0, 1.0,
+                0.34 * out.barPhaseConfidence + 0.18 * out.keyConfidence + 0.18 * out.chromaDiversity
+                + 0.15 * c2Score + 0.15 * bridgeScore);
+            out.conservativeMode = (nBars < 12) || (out.barPhaseConfidence < 0.46 && out.chromaDiversity < 0.20);
         }
 
         const auto pct = [](double x) { return juce::String((int)std::llround(juce::jlimit(0.0, 1.0, x) * 100.0)); };
@@ -2192,13 +2553,16 @@ namespace
         const int b1e = out.build1Start + 1, b1f = juce::jmin(nBars, out.build1Start + buildBars);
         const int b2e = out.build2Start + 1, b2f = juce::jmin(nBars, out.build2Start + buildBars);
         out.selectionBasis = "Chorus1=乐句窗口中能量/人声/鼓组综合得分最高；Chorus2="
-            + (out.chorus2Reused ? juce::String("未找到能量≥82%且相似度≥0.70的非重叠窗口，复用 Chorus1")
-                                 : juce::String("非重叠窗口中能量≥82%、特征相似度≥0.70 且综合得分最高"))
-            + "；Verse=避开 Drop/Build/Intro/Outro 后能量最接近副歌 58% 的有人声乐句；Build=所选 Drop 边界前 "
+            + (out.chorus2Reused ? juce::String("未找到能量≥82%且综合相似度（0.72 分轨 + 0.28 Chroma）≥0.68 的非重叠窗口，复用 Chorus1")
+                                 : juce::String("非重叠窗口中能量≥82%、综合相似度（0.72 分轨 + 0.28 Chroma）≥0.68 且综合得分最高"))
+            + "；Verse=避开 Drop/Build/Intro/Outro 后综合能量接近副歌 58%、人声与和声轮廓（Chroma）匹配最佳的乐句；Build=所选 Drop 边界前 "
             + juce::String(buildBars) + " 小节；Breakdown=优先避开 Drop/Verse/Build/Intro/Outro 的低能量有人声乐句，无独立桥段时按“不与 Verse 重叠 → 允许同源”逐级放宽";
-        out.summary = "小节级结构识别：乐句网格 4 小节（相位偏移 " + juce::String(out.phraseOffset)
+        out.summary = "小节级结构识别：乐句网格 " + juce::String(phraseStep) + " 小节（相位偏移 " + juce::String(out.phraseOffset)
             + " 小节）· 首拍/小节相位置信度 " + pct(out.barPhaseConfidence) + "%（节拍网格 " + pct(out.beatGridConfidence)
-            + "% / 首拍重音 " + pct(out.downbeatStrength) + "%）；Chorus1 第 " + juce::String(c1e) + "–" + juce::String(c1f)
+            + "% / 首拍重音 " + pct(out.downbeatStrength) + "%）· 调性 " + out.keyName + "（置信度 "
+            + juce::String(out.keyConfidence * 100.0, 0) + "%）· 和声多样性 " + juce::String(out.chromaDiversity * 100.0, 0)
+            + "% · 结构置信度 " + pct(out.structureConfidence) + "%" + (out.conservativeMode ? juce::String("（保守编排）") : juce::String())
+            + "；Chorus1 第 " + juce::String(c1e) + "–" + juce::String(c1f)
             + " 小节（能量 " + juce::String(out.chorus1Energy * 100.0, 0) + "%）"
             + (out.chorus2Reused ? juce::String("；Chorus2 复用 Chorus1")
                                  : ("；Chorus2 第 " + juce::String(c2e) + "–" + juce::String(c2f) + " 小节（相似度 "
@@ -2225,11 +2589,34 @@ namespace
         double loudnessScore = 0.0;
     };
 
+    // 2.9.2：编排/诊断指标（由 runDjRemix 在规划完成后统计，供质量评分器拆分 musicScore / mixScore）
+    struct ArrangementDiagnostics
+    {
+        int totalSourceBars = 0, uniqueSourceBars = 0;
+        double duplicateSourceRatio = 0.0;
+        double sourceDiversityScore = 100.0;
+        int vocalCutChecked = 0, vocalCutSafe = 0;
+        double vocalCutScore = 1.0;
+        double keyConfidence = 0.0;
+        double gridStability = 1.0, gridDriftMs = 0.0;
+        double structureConfidence = 0.0;
+        int downbeatRotation = 0;
+        bool conservativeMode = false;
+        int candidateEvaluations = 0, reassignedSections = 0;
+        juce::String reassignmentDetail;
+        juce::String keyName;
+        // 2.9.2：AI 操作日志逐段展示所需的数据
+        juce::String arrangementModeLabel;
+    };
+
     struct RemixQualityReport
     {
         double overallScore = 0.0;
+        double mixScore = 0.0, musicScore = 0.0;
         double loudnessScore = 0.0, dynamicsScore = 0.0, peakScore = 0.0;
         double transitionScore = 0.0, structureScore = 0.0, hookScore = 0.0;
+        double sourceDiversityScore = 0.0, vocalCutScore = 0.0;
+        double duplicateSourceRatio = 0.0, structureConfidence = 0.0;
         double dropGrooveLu = 0.0, dropEtherealLu = 0.0;
         double maxSectionLoudnessDeviation = 0.0;
         float maxBoundaryStepRatio = 0.0;
@@ -2243,8 +2630,14 @@ namespace
         {
             auto* o = new juce::DynamicObject();
             o->setProperty("score", overallScore);
+            o->setProperty("mixScore", mixScore);
+            o->setProperty("musicScore", musicScore);
             o->setProperty("verdict", verdict);
             o->setProperty("loudnessScore", loudnessScore);
+            o->setProperty("sourceDiversityScore", sourceDiversityScore);
+            o->setProperty("vocalCutScore", vocalCutScore);
+            o->setProperty("duplicateSourceRatio", duplicateSourceRatio);
+            o->setProperty("structureConfidence", structureConfidence);
             o->setProperty("dynamicsScore", dynamicsScore);
             o->setProperty("peakScore", peakScore);
             o->setProperty("transitionScore", transitionScore);
@@ -2285,7 +2678,8 @@ namespace
                                                    const std::vector<MixSectionRange>& ranges,
                                                    const std::vector<float>& mixL, const std::vector<float>& mixR,
                                                    double sr, const RhythmAnalysis& rhythm,
-                                                   const BarStructureAnalysis& structure, bool drumsRewritten)
+                                                   const BarStructureAnalysis& structure, bool drumsRewritten,
+                                                   const ArrangementDiagnostics& arr)
     {
         RemixQualityReport rep;
         const int N = (int)juce::jmin(mixL.size(), mixR.size());
@@ -2517,6 +2911,15 @@ namespace
             rep.hookScore = 100.0 * juce::jlimit(0.0, 1.0,
                 0.40 * v + 0.25 * e + 0.20 * (double)rhythm.score + 0.15 * structure.barPhaseConfidence);
         }
+        // 2.9.2：拆分为混音分 mixScore 与音乐编排分 musicScore（旧综合分公式保持不变便于基线对比）
+        rep.sourceDiversityScore = arr.sourceDiversityScore;
+        rep.vocalCutScore = arr.vocalCutScore * 100.0;
+        rep.duplicateSourceRatio = arr.duplicateSourceRatio;
+        rep.structureConfidence = structure.structureConfidence;
+        rep.mixScore = juce::jlimit(0.0, 100.0, 0.30 * rep.loudnessScore + 0.20 * rep.dynamicsScore
+            + 0.15 * rep.peakScore + 0.35 * rep.transitionScore);
+        rep.musicScore = juce::jlimit(0.0, 100.0, 0.35 * rep.structureScore + 0.25 * rep.hookScore
+            + 0.25 * rep.sourceDiversityScore + 0.15 * rep.vocalCutScore);
         rep.overallScore = 0.26 * rep.loudnessScore + 0.16 * rep.dynamicsScore + 0.14 * rep.peakScore
             + 0.14 * rep.transitionScore + 0.14 * rep.structureScore + 0.16 * rep.hookScore;
         rep.verdict = rep.overallScore >= 85.0 ? "优秀" : (rep.overallScore >= 75.0 ? "良好" : (rep.overallScore >= 65.0 ? "可用（有优化空间）" : "需检查"));
@@ -2528,6 +2931,14 @@ namespace
         r << "评分构成：分段响度 " << f1(rep.loudnessScore) << " / 动态对比 " << f1(rep.dynamicsScore)
           << " / 峰值干净度 " << f1(rep.peakScore) << " / 转场衔接 " << f1(rep.transitionScore)
           << " / 结构置信 " << f1(rep.structureScore) << " / Hook 潜力 " << f1(rep.hookScore) << "\n";
+        r << "拆分评分：混音分 mixScore " << f1(rep.mixScore) << " / 100（响度/动态/峰值/转场）；音乐编排分 musicScore "
+          << f1(rep.musicScore) << " / 100（结构 " << f1(rep.structureScore) << " + Hook " << f1(rep.hookScore)
+          << " + 素材多样性 " << f1(rep.sourceDiversityScore) << " + 人声切点 " << f1(rep.vocalCutScore) << "）· 源素材重复率 "
+          << f1(rep.duplicateSourceRatio * 100.0) << "% · 结构综合置信度 " << f1(rep.structureConfidence * 100.0) << "%"
+          << " · 调性 " << arr.keyName << "（" << f1(arr.keyConfidence * 100.0) << "%）"
+          << " · 网格漂移 " << f2(arr.gridDriftMs) << " ms / 稳定度 " << f2(arr.gridStability)
+          << " · 首拍旋转 " << arr.downbeatRotation << " 拍 · " << (arr.conservativeMode ? "低置信度→保守编排" : "标准编排")
+          << " · 重选源 " << arr.reassignedSections << " 段（评估 " << arr.candidateEvaluations << " 个候选）\n";
         r << "客观摘要：Drop-Groove " << (rep.dropGrooveLu >= 0 ? "+" : "") << f1(rep.dropGrooveLu) << " LU；Drop-Ethereal "
           << (rep.dropEtherealLu >= 0 ? "+" : "") << f1(rep.dropEtherealLu) << " LU；削波采样 " << rep.totalClipSamples
           << "；段落边界突变最大 " << f1(rep.maxBoundaryStepRatio) << "×（点击阈值 8×，边界点击 "
@@ -2781,7 +3192,8 @@ struct PhraseAlignResult
             }
         }
 
-        // 3) 实在找不到成对窗口时：只把起点吸附到最近谷底，避免在长音中硬切
+        // 3) 实在找不到成对窗口时：起点吸附到最近谷底，终点也尽量吸附到最近谷底（允许略微缩短句尾留白），
+        //    避免在长音/字中间硬切，也避免只对齐起点而句尾仍落在人声长音上。
         if (!map.isSafe(nominalStart))
         {
             if (const auto* v = map.nearest(nominalStart, nominalStart - maxStartBack, nominalStart + maxStartFwd))
@@ -2789,8 +3201,30 @@ struct PhraseAlignResult
                 const double s = v->centerSec;
                 if (s < nominalEnd - dur * 0.5)
                 {
-                    out.startSec = s; out.endSec = juce::jmin(nominalEnd, s + dur);
-                    out.shiftSec = s - nominalStart; out.trimSec = juce::jmax(0.0, dur - (out.endSec - out.startSec));
+                    double e = juce::jmin(nominalEnd, s + dur);
+                    const auto* ev = map.nearest(e, e - maxEndBack, e + maxEndFwd);
+                    if (ev != nullptr && ev->centerSec > s + dur * 0.5) e = ev->centerSec;
+                    if (e > s + 0.15)
+                    {
+                        out.startSec = s; out.endSec = e;
+                        out.shiftSec = s - nominalStart; out.trimSec = juce::jmax(0.0, dur - (e - s));
+                        out.aligned = true;
+                    }
+                }
+            }
+        }
+        // 3b) 起点已在安全谷底但终点不在：同样把终点吸附到最近谷底，保证句尾不硬切字
+        if (!map.isSafe(nominalEnd))
+        {
+            const double e0 = out.aligned ? out.endSec : nominalEnd;
+            if (const auto* ev = map.nearest(e0, e0 - maxEndBack, e0 + maxEndFwd))
+            {
+                const double s0 = out.aligned ? out.startSec : nominalStart;
+                if (ev->centerSec > s0 + 0.15 && ev->centerSec <= nominalEnd + maxEndFwd)
+                {
+                    out.startSec = s0; out.endSec = ev->centerSec;
+                    out.shiftSec = s0 - nominalStart;
+                    out.trimSec = juce::jmax(0.0, dur - (out.endSec - out.startSec));
                     out.aligned = true;
                 }
             }
@@ -3095,6 +3529,19 @@ struct PhraseAlignResult
         return "标准 DJ Drop（完整手法）";
     }
 
+    static int remixMainBarsFor(int nBars)
+    {
+        if (nBars < 12) return 2;   // 短素材（如 8 小节）改用 2 小节段落，避免 4 小节块被反复整块复制
+        if (nBars < 32) return 4;
+        return 8;
+    }
+
+    static int remixBuildBarsFor(int nBars)
+    {
+        const int mb = remixMainBarsFor(nBars);
+        return mb >= 8 ? 4 : (mb >= 4 ? 2 : 1);
+    }
+
     RemixQuickAnalysis analyzeRemixBeats(const juce::AudioBuffer<float>& source, int sampleRate, double maxSeconds)
     {
         RemixQuickAnalysis res;
@@ -3113,7 +3560,7 @@ struct PhraseAlignResult
         res.ok = a.nBars >= 4;
         res.bpm = a.bpm; res.confidence = a.confidence; res.beatOffsetSec = a.beat0Sec;
         res.bars = a.nBars; res.durationSec = a.durationSec;
-        const int mainBars = a.nBars >= 32 ? 8 : 4;
+        const int mainBars = remixMainBarsFor(a.nBars);
         int bestStart = 0; double bestE = -1.0;
         for (int s = 0; s + mainBars <= a.nBars; ++s)
         {
@@ -3182,13 +3629,18 @@ struct PhraseAlignResult
                     1, true,
                     "节拍检测完成：BPM " + juce::String(analysis.bpm, 1) + "（置信度 " + juce::String(analysis.confidence * 100.0f, 0)
                         + "%），共 " + juce::String(analysis.nBars) + " 个 4/4 小节，首拍相位 "
-                        + juce::String(analysis.beat0Sec * 1000.0, 0) + " ms");
+                        + juce::String(analysis.beat0Sec * 1000.0, 0) + " ms（首拍校验旋转 " + juce::String(analysis.downbeatRotation)
+                        + " 拍 / 低频重音对比 " + juce::String(analysis.downbeatLowContrast, 2)
+                        + "×）；网格漂移 " + juce::String(analysis.gridDriftBeats * analysis.beatSec * 1000.0, 0)
+                        + " ms（稳定度 " + juce::String(analysis.gridStability, 2) + "）；调性 "
+                        + keyNameFor(analysis.keyTonic, analysis.keyMajor) + "（置信度 "
+                        + juce::String(analysis.keyConfidence * 100.0f, 0) + "%）");
 
         // ---------------- Step 1: Demucs 分轨 ----------------
         const int nBars = analysis.nBars;
         const bool longSong = nBars >= 32;
-        const int mainBars = longSong ? 8 : 4;
-        const int buildBars = longSong ? 4 : 2;
+        const int mainBars = remixMainBarsFor(nBars);
+        const int buildBars = remixBuildBarsFor(nBars);
         const int phrase = mainBars >= 8 ? 4 : 2;
         auto phraseCandidates = [&](int lengthBars)
         {
@@ -3440,6 +3892,133 @@ std::map<juce::String, juce::AudioBuffer<float>> stems;
         addSec(juce::String::fromUTF8("Build-up 2 · 再蓄力"), "build", buildBars, build2Src);
         addSec(juce::String::fromUTF8("Drop 2 · 回归爆发"), "drop", mainBars, drop2Start);
         addSec(juce::String::fromUTF8("Outro · 淡出与尾韵"), "outro", mainBars, outroStart);
+
+        // 2.9.2：多候选选源 + 素材去重（在保持 Drop 锚点的前提下，对 Intro/Outro/Groove/Ethereal/Build 评估所有网格候选，
+        // 以“减少与已用源小节的重叠”为第一优先级、按段落类型偏好择优，避免同一 8 小节乐句被反复拼贴）。
+        ArrangementDiagnostics arr;
+        arr.keyName = keyNameFor(analysis.keyTonic, analysis.keyMajor);
+        arr.keyConfidence = analysis.keyConfidence;
+        arr.gridStability = analysis.gridStability;
+        arr.gridDriftMs = analysis.gridDriftBeats * analysis.beatSec * 1000.0;
+        arr.downbeatRotation = analysis.downbeatRotation;
+        arr.structureConfidence = structure.structureConfidence;
+        arr.conservativeMode = structure.conservativeMode;
+        arr.arrangementModeLabel = structure.conservativeMode ? "低置信度保守编排（均匀分散素材、避免重复）" : "标准编排（结构驱动 + 候选择优）";
+        {
+            auto barOverlap = [](int a0, int alen, int b0, int blen) -> int
+            {
+                const int lo = juce::jmax(a0, b0), hi = juce::jmin(a0 + alen, b0 + blen);
+                return juce::jmax(0, hi - lo);
+            };
+            auto overlapWithOthers = [&](int idx, int cand, int len) -> int
+            {
+                int ov = 0;
+                for (int j = 0; j < (int)plan.size(); ++j)
+                    if (j != idx)
+                        ov += barOverlap(cand, len, plan[(size_t)j].srcBar, plan[(size_t)j].lengthBars);
+                return ov;
+            };
+            auto typePriority = [](const juce::String& t) -> int
+            {
+                if (t == "intro") return 0;
+                if (t == "outro") return 1;
+                if (t == "groove") return 2;
+                if (t == "ethereal") return 3;
+                if (t == "build") return 4;
+                return 100; // drop 锚点保持不动
+            };
+            const int candStep = mainBars >= 8 ? 4 : 2;
+            auto meanChromaAt = [&](int start, int len) -> std::array<double, 12>
+            {
+                std::array<double, 12> m { };
+                if (analysis.barChroma.size() >= (size_t)nBars)
+                {
+                    for (int b = juce::jmax(0, start); b < juce::jmin(nBars, start + len); ++b)
+                        for (int pc = 0; pc < 12; ++pc) m[(size_t)pc] += (double)analysis.barChroma[(size_t)b][(size_t)pc];
+                }
+                double n = 0.0;
+                for (double x : m) n += x * x;
+                n = std::sqrt(n);
+                if (n > 1.0e-9) for (auto& x : m) x /= n;
+                return m;
+            };
+            auto chromaCos = [](const std::array<double, 12>& x, const std::array<double, 12>& y) -> double
+            {
+                double dot = 0.0, nx = 0.0, ny = 0.0;
+                for (int d = 0; d < 12; ++d)
+                {
+                    dot += x[(size_t)d] * y[(size_t)d];
+                    nx += x[(size_t)d] * x[(size_t)d];
+                    ny += y[(size_t)d] * y[(size_t)d];
+                }
+                return dot / (std::sqrt(nx * ny) + 1.0e-9);
+            };
+            const auto chorusChroma = meanChromaAt(structure.chorus1Start, mainBars);
+            for (int pass = 0; pass < 5; ++pass)
+            {
+                for (int i = 0; i < (int)plan.size(); ++i)
+                {
+                    auto& p = plan[(size_t)i];
+                    if (typePriority(p.type) != pass) continue;
+                    const int len = p.lengthBars;
+                    const int curOv = overlapWithOthers(i, p.srcBar, len);
+                    if (curOv <= juce::jmax(1, (int)(len * 0.24))) continue; // 允许 ≤1 小节/≤24% 的自然衔接重叠
+                    int bestCand = -1, bestOv = curOv;
+                    double bestScore = -1.0e18;
+                    const int step = len <= 1 ? 1 : candStep;
+                    for (int c = 0; c + len <= nBars; c += step)
+                    {
+                        const int ov = overlapWithOthers(i, c, len);
+                        if (ov >= curOv) continue;
+                        const double e = windowMean(analysis.barEnergy, c, len);
+                        double pref = 0.0;
+                        if (p.type == "intro") pref = -0.45 * e + 0.16 * (1.0 - (double)c / (double)juce::jmax(1, nBars));
+                        else if (p.type == "outro") pref = -0.30 * e + 0.30 * ((double)c / (double)juce::jmax(1, nBars));
+                        else if (p.type == "ethereal") pref = -0.85 * e;
+                        else if (p.type == "groove") pref = -std::abs(e - 0.58 * structure.chorus1Energy);
+                        else if (p.type == "build") pref = -0.18 * e;
+                        // 与副歌和声轮廓接近的候选优先（Chroma 兼容度，同调/近关系调更顺耳）
+                        double chord = 0.0;
+                        if (analysis.barChroma.size() >= (size_t)nBars && c + len <= nBars)
+                            chord = chromaCos(meanChromaAt(c, len), chorusChroma);
+                        const double score = -8.0 * (double)ov + pref + 0.10 * chord;
+                        ++arr.candidateEvaluations;
+                        if (score > bestScore) { bestScore = score; bestCand = c; bestOv = ov; }
+                    }
+                    if (bestCand >= 0 && bestCand != p.srcBar)
+                    {
+                        if (arr.reassignmentDetail.isNotEmpty()) arr.reassignmentDetail << "；";
+                        arr.reassignmentDetail << p.type << " 源小节 " << (p.srcBar + 1) << "→" << (bestCand + 1)
+                                               << "（重叠 " << curOv << "→" << bestOv << " 小节）";
+                        p.srcBar = bestCand;
+                        ++arr.reassignedSections;
+                    }
+                }
+            }
+            // 源小节覆盖率 / 重复率（按 1 小节粒度取并集）
+            std::vector<bool> used((size_t)juce::jmax(1, nBars), false);
+            int totalBarsPlanned = 0;
+            for (const auto& p : plan)
+            {
+                totalBarsPlanned += p.lengthBars;
+                for (int b = p.srcBar; b < juce::jmin(nBars, p.srcBar + p.lengthBars); ++b)
+                    if (b >= 0) used[(size_t)b] = true;
+            }
+            int uniq = 0;
+            for (bool u : used) if (u) ++uniq;
+            arr.totalSourceBars = totalBarsPlanned;
+            arr.uniqueSourceBars = juce::jmin(uniq, totalBarsPlanned);
+            arr.duplicateSourceRatio = totalBarsPlanned > 0
+                ? juce::jlimit(0.0, 1.0, 1.0 - (double)arr.uniqueSourceBars / (double)totalBarsPlanned) : 0.0;
+            arr.sourceDiversityScore = 100.0 * juce::jlimit(0.0, 1.0, 1.0 - arr.duplicateSourceRatio * 1.15);
+            if (arr.reassignmentDetail.isNotEmpty())
+                em.progress(2, kSteps, 0.86f, 0.625f, "识别段落与情绪曲线",
+                            "素材去重：重选源 " + juce::String(arr.reassignedSections) + " 段（评估 "
+                                + juce::String(arr.candidateEvaluations) + " 个候选），源素材重复率 "
+                                + juce::String(arr.duplicateSourceRatio * 100.0, 0) + "%",
+                            0, true, "多候选选源/去重：" + arr.reassignmentDetail + "；源素材覆盖率 "
+                                + juce::String((int)std::llround((1.0 - arr.duplicateSourceRatio) * 100.0)) + "%");
+        }
         const int totalBars = timelineBar;
         const double beatSec = analysis.beatSec;
         const double secPerBeat = beatSec;
@@ -3450,6 +4029,15 @@ std::map<juce::String, juce::AudioBuffer<float>> stems;
         int phraseAlignedCount = 0;
         double phraseMaxShiftMs = 0.0, phraseMaxTrimMs = 0.0;
         juce::String phraseAlignDetail;
+        int vocalCutChecked = 0, vocalCutSafe = 0;
+        auto isVocalCutSafe = [&](double t) -> bool
+        {
+            if (phraseMap.isSafe(t)) return true;
+            if (phraseMap.whisperRefined)
+                for (double c : phraseMap.whisperCuts)
+                    if (std::abs(c - t) <= 0.05) return true;
+            return false;
+        };
         for (size_t pi = 0; pi < plan.size(); ++pi)
         {
             auto& p = plan[pi];
@@ -3463,6 +4051,11 @@ std::map<juce::String, juce::AudioBuffer<float>> stems;
             const double maxShift = (phraseMap.whisperRefined ? 0.45 : 0.30) * barSec;
             const double sb = maxShift, sf = maxShift, eb = maxShift, ef = maxShift;
             const auto ar = alignToPhraseWindow(phraseMap, nomStart, nomEnd, sb, sf, eb, ef, isDrop ? 0.80 : 0.72);
+            if (hasVocals)
+            {
+                vocalCutChecked += 2;
+                vocalCutSafe += (isVocalCutSafe(ar.startSec) ? 1 : 0) + (isVocalCutSafe(ar.endSec) ? 1 : 0);
+            }
             if (!ar.aligned) continue;
             p.srcShiftSec = ar.shiftSec;
             p.srcLimitSec = juce::jlimit(0.25 * dur, dur, ar.endSec - ar.startSec);
@@ -3477,6 +4070,10 @@ std::map<juce::String, juce::AudioBuffer<float>> stems;
                                   << "ms / 句尾留白" << juce::String(trimMs, 0) << "ms";
             }
         }
+        arr.vocalCutChecked = vocalCutChecked;
+        arr.vocalCutSafe = vocalCutSafe;
+        arr.vocalCutScore = vocalCutChecked > 0 ? juce::jlimit(0.0, 1.0, (double)vocalCutSafe / (double)vocalCutChecked)
+                                                 : (hasVocals ? 0.5 : 1.0);
         if (phraseMap.valid)
         {
             const juce::String alignHead = (phraseMap.whisperRefined
@@ -3930,14 +4527,16 @@ std::map<juce::String, juce::AudioBuffer<float>> stems;
         // 阶段 3：重建母带后终混，生成本地客观评估报告与轻量结构/Hook打分
         std::vector<float> finalMixL, finalMixR;
         mixDownTracks(tr, finalMixL, finalMixR, totalSamples);
-        const RemixQualityReport quality = evaluateRemixQuality(tr, mixRanges, finalMixL, finalMixR, kRemixSr, rhythm, structure, drumsRewritten);
+        const RemixQualityReport quality = evaluateRemixQuality(tr, mixRanges, finalMixL, finalMixR, kRemixSr, rhythm, structure, drumsRewritten, arr);
         result.qualityScore = (float)quality.overallScore;
         result.qualityReport = quality.report;
         em.progress(4, kSteps, 1.0f, 0.888f, "渲染多轨音频", "本地评估完成", 1, true,
                     "本地评估报告：综合 " + juce::String(quality.overallScore, 1) + " / 100（" + quality.verdict
-                        + "）；分段响度 " + juce::String(quality.loudnessScore, 1) + " / 动态对比 " + juce::String(quality.dynamicsScore, 1)
+                        + "）；混音分 " + juce::String(quality.mixScore, 1) + " / 音乐编排分 " + juce::String(quality.musicScore, 1)
+                        + "；分段响度 " + juce::String(quality.loudnessScore, 1) + " / 动态对比 " + juce::String(quality.dynamicsScore, 1)
                         + " / 峰值干净度 " + juce::String(quality.peakScore, 1) + " / 转场衔接 " + juce::String(quality.transitionScore, 1)
                         + " / 结构置信 " + juce::String(quality.structureScore, 1) + " / Hook 潜力 " + juce::String(quality.hookScore, 1)
+                        + " / 素材多样性 " + juce::String(quality.sourceDiversityScore, 1) + " / 人声切点 " + juce::String(quality.vocalCutScore, 1)
                         + "；削波采样 " + juce::String(quality.totalClipSamples) + "，边界突变最大 "
                         + juce::String(quality.maxBoundaryStepRatio, 1) + "×");
 
@@ -4146,8 +4745,38 @@ std::map<juce::String, juce::AudioBuffer<float>> stems;
             planObj->setProperty("master", mo);
         }
         planObj->setProperty("qualityScore", quality.overallScore);
+        planObj->setProperty("musicScore", quality.musicScore);
+        planObj->setProperty("mixScore", quality.mixScore);
         planObj->setProperty("qualityReport", quality.report);
         planObj->setProperty("quality", quality.toJson());
+        planObj->setProperty("keyName", arr.keyName);
+        planObj->setProperty("keyTonic", analysis.keyTonic);
+        planObj->setProperty("keyMajor", analysis.keyMajor);
+        planObj->setProperty("keyConfidence", (double)analysis.keyConfidence);
+        planObj->setProperty("gridStability", analysis.gridStability);
+        planObj->setProperty("gridDriftMs", arr.gridDriftMs);
+        planObj->setProperty("downbeatRotation", analysis.downbeatRotation);
+        planObj->setProperty("barPhaseConfidence", structure.barPhaseConfidence);
+        planObj->setProperty("structureConfidence", structure.structureConfidence);
+        planObj->setProperty("chromaDiversity", structure.chromaDiversity);
+        planObj->setProperty("phraseStep", structure.phraseBars);
+        planObj->setProperty("conservativeMode", structure.conservativeMode);
+        {
+            auto* ao = new juce::DynamicObject();
+            ao->setProperty("mode", structure.conservativeMode ? "conservative" : "standard");
+            ao->setProperty("modeLabel", arr.arrangementModeLabel);
+            ao->setProperty("candidateEvaluations", arr.candidateEvaluations);
+            ao->setProperty("reassignedSections", arr.reassignedSections);
+            ao->setProperty("reassignmentDetail", arr.reassignmentDetail);
+            ao->setProperty("totalSourceBars", arr.totalSourceBars);
+            ao->setProperty("uniqueSourceBars", arr.uniqueSourceBars);
+            ao->setProperty("duplicateSourceRatio", arr.duplicateSourceRatio);
+            ao->setProperty("sourceDiversityScore", arr.sourceDiversityScore);
+            ao->setProperty("vocalCutChecked", arr.vocalCutChecked);
+            ao->setProperty("vocalCutSafe", arr.vocalCutSafe);
+            ao->setProperty("vocalCutScore", arr.vocalCutScore);
+            planObj->setProperty("arrangement", ao);
+        }
         juce::Array<juce::var> secArr;
         for (const auto& s : result.sections)
         {
@@ -4211,6 +4840,22 @@ std::map<juce::String, juce::AudioBuffer<float>> stems;
                 + " limGR=" + juce::String(master.limMaxGrDb, 2) + "dB"
                 + " sidechain=" + juce::String(master.sidechainDepthDb, 2) + "dB"
                 + " qualityScore=" + juce::String(quality.overallScore, 1)
+                + " musicScore=" + juce::String(quality.musicScore, 1)
+                + " mixScore=" + juce::String(quality.mixScore, 1)
+                + " key=" + arr.keyName + "(" + juce::String(arr.keyConfidence, 2) + ")"
+                + " keyConfidence=" + juce::String(arr.keyConfidence, 2)
+                + " gridStability=" + juce::String(arr.gridStability, 2)
+                + " gridDriftMs=" + juce::String(arr.gridDriftMs, 0)
+                + " downbeatRotation=" + juce::String(arr.downbeatRotation)
+                + " structureConfidence=" + juce::String(arr.structureConfidence, 2)
+                + " conservative=" + juce::String(arr.conservativeMode ? 1 : 0)
+                + " sourceDiversity=" + juce::String(arr.sourceDiversityScore, 1)
+                + " duplicateSourceRatio=" + juce::String(arr.duplicateSourceRatio, 2)
+                + " uniqueSourceBars=" + juce::String(arr.uniqueSourceBars) + "/" + juce::String(arr.totalSourceBars)
+                + " vocalCutScore=" + juce::String(arr.vocalCutScore, 2)
+                + " vocalCutSafe=" + juce::String(arr.vocalCutSafe) + "/" + juce::String(arr.vocalCutChecked)
+                + " candidateEvals=" + juce::String(arr.candidateEvaluations)
+                + " reassigned=" + juce::String(arr.reassignedSections)
                 + " clipSamples=" + juce::String(quality.totalClipSamples)
                 + " boundaryStepMax=" + juce::String(quality.maxBoundaryStepRatio, 1)
                 + " totalBeats=" + juce::String(totalBeats, 1) + " sections=" + juce::String((int)plan.size()));
@@ -4228,6 +4873,14 @@ std::map<juce::String, juce::AudioBuffer<float>> stems;
         logText << "汇总：" << summary << "\n";
         logText << structure.summary << "\n";
         logText << "选源依据：" << structure.selectionBasis << "\n";
+        logText << "调性与网格：调性 " << arr.keyName << "（置信度 " << juce::String(arr.keyConfidence * 100.0, 0)
+                << "%）· 首拍校验旋转 " << juce::String(arr.downbeatRotation) << " 拍 · 网格稳定度 "
+                << juce::String(arr.gridStability, 2) << "（最大漂移 " << juce::String(arr.gridDriftMs, 0)
+                << " ms）· 结构综合置信度 " << juce::String(arr.structureConfidence * 100.0, 0) << "%\n";
+        logText << "编排策略：" << arr.arrangementModeLabel << " · 源素材去重 " << juce::String(arr.uniqueSourceBars)
+                << "/" << juce::String(arr.totalSourceBars) << " 小节（重复率 " << juce::String(arr.duplicateSourceRatio * 100.0, 0)
+                << "%，多样性得分 " << juce::String(arr.sourceDiversityScore, 1) << "）· 人声切点安全 " << juce::String(arr.vocalCutSafe)
+                << "/" << juce::String(arr.vocalCutChecked) << (arr.reassignmentDetail.isNotEmpty() ? " · 重选源：" + arr.reassignmentDetail : juce::String()) << "\n";
         logText << "节奏感判定：" << juce::String((int)std::llround(rhythm.score * 100.0f)) << "/100（拍点覆盖 "
                 << juce::String((int)std::llround(rhythm.beatCoverage * 100.0f)) << "% / 网格对齐 "
                 << juce::String((int)std::llround(rhythm.gridAlignment * 100.0f)) << "% / 脉冲清晰度 "
