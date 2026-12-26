@@ -1358,6 +1358,7 @@ namespace
         float finalRmsDb = -120.0f;
         float finalLufs = -120.0f;
         float sidechainDepthDb = 0.0f;
+        int vocalBoundarySmoothCount = 0;
         std::vector<SectionLoudnessMetric> sections;
     };
 
@@ -1502,12 +1503,15 @@ namespace
                 const int B = juce::jlimit(1, N - 1, ranges[ri].endSample);
                 const auto& aT = ranges[ri].type;
                 const auto& bT = ranges[ri + 1].type;
-                double preSec = 0.12, postSec = 0.16;
-                if (bT == "drop") { preSec = 0.04; postSec = 0.08; }
-                else if (aT == "ethereal" && bT == "build") { preSec = 0.25; postSec = 0.35; }
-                else if (aT == "drop" && bT == "ethereal") { preSec = 0.20; postSec = 0.35; }
-                else if (bT == "build") { preSec = 0.18; postSec = 0.22; }
-                else if (bT == "outro") { preSec = 0.18; postSec = 0.28; }
+                double preSec = 0.14, postSec = 0.18;
+                // 2.9.1：段落响度修正差在边界两侧做更平缓的等响度过渡，避免段首/段尾电平台阶
+                if (bT == "drop") { preSec = 0.10; postSec = 0.16; }
+                else if (aT == "intro" && bT == "groove") { preSec = 0.24; postSec = 0.34; }
+                else if (aT == "ethereal" && bT == "build") { preSec = 0.32; postSec = 0.46; }
+                else if (aT == "drop" && bT == "ethereal") { preSec = 0.24; postSec = 0.40; }
+                else if (aT == "drop" && bT == "outro") { preSec = 0.26; postSec = 0.42; }
+                else if (bT == "build") { preSec = 0.20; postSec = 0.26; }
+                else if (bT == "outro") { preSec = 0.20; postSec = 0.30; }
                 const int pre = (int)std::llround(preSec * sr);
                 const int post = (int)std::llround(postSec * sr);
                 const int w0 = juce::jmax(0, B - pre);
@@ -1693,6 +1697,96 @@ namespace
                 peak = juce::jmax(peak, juce::jmax(std::abs(l), std::abs(r)));
                 sumSq += (double)l * l + (double)r * r;
             }
+        }
+        // 2.9.1：边界人声入口平滑（放在母带/分段响度/限幅之后，避免后续分段增益把平滑结果重新推高）。
+        // 用与质量评估一致的“人声+空灵湿声 200ms RMS”口径，若新段比前 200ms 高出 >4.2dB，
+        // 反算所需入口衰减并用 0.4–0.9s smoothStep 柔和显现，把突跳压到约 4dB 以内。
+        {
+            auto dbVal = [](double x) { return 20.0 * std::log10(juce::jmax(1.0e-6, x)); };
+            auto busStats = [&](int startSample, int windowLen, bool withGain, float g0, int ramp, int envStart) -> double
+            {
+                const int a = juce::jmax(0, startSample);
+                const int b = juce::jmin(N, startSample + windowLen);
+                if (b <= a) return 0.0;
+                double sum = 0.0; int cnt = 0;
+                for (int ti : { kVocal, kVocalAir })
+                {
+                    const auto& buf = tr[(size_t)ti].buf;
+                    const int bn = juce::jmin(N, buf.getNumSamples());
+                    const float vol = tr[(size_t)ti].volume;
+                    if (vol <= 0.0f) continue;
+                    const int e = juce::jmin(b, bn);
+                    if (e <= a) continue;
+                    const float* pl = buf.getReadPointer(0);
+                    const float* pr = buf.getReadPointer(buf.getNumChannels() > 1 ? 1 : 0);
+                    for (int n = a; n < e; ++n)
+                    {
+                        double g = 1.0;
+                        if (withGain && n >= envStart)
+                        {
+                            const int k = n - envStart;
+                            if (k < ramp)
+                            {
+                                const float t = (float)k / (float)juce::jmax(1, ramp - 1);
+                                g = (double)(g0 + (1.0f - g0) * smoothStep(t));
+                            }
+                        }
+                        const double l = (double)pl[n] * g, r = (double)pr[n] * g;
+                        sum += (l * l + r * r) * (double)vol * vol;
+                        cnt += 2;
+                    }
+                }
+                return cnt > 0 ? std::sqrt(sum / (double)cnt) : 0.0;
+            };
+            const int vwMax = (int)std::llround(0.20 * sr);
+            for (size_t pi = 1; pi < ranges.size(); ++pi)
+            {
+                const int s0 = juce::jlimit(0, N, ranges[pi].startSample);
+                const int vw = juce::jmin(vwMax, juce::jmin(s0, N - s0));
+                if (vw <= 16) continue;
+                const double rOld = busStats(s0 - vw, vw, false, 1.0f, 0, s0);
+                const double rNew = busStats(s0, vw, false, 1.0f, 0, s0);
+                if (rOld <= 1.0e-3 || rNew <= 1.4e-3) continue;
+                const double jumpDb = dbVal(rNew) - dbVal(rOld);
+                if (jumpDb <= 4.2) continue;
+                const double rampMs = jumpDb > 8.0 ? 900.0 : (jumpDb > 5.5 ? 650.0 : 420.0);
+                const int ramp = juce::jlimit(1, N - s0, (int)std::llround(rampMs * 0.001 * sr));
+                // 目标：边界后 200ms RMS 比边界前最多高 4.0dB（阈值 5.5dB 留 1.5dB 余量）
+                const double targetNew = rOld * std::pow(10.0, 4.0 / 20.0);
+                double lo = 0.0, hi = 32.0;
+                for (int it = 0; it < 28; ++it)
+                {
+                    const double mid = 0.5 * (lo + hi);
+                    const float g0 = (float)std::pow(10.0, -mid / 20.0);
+                    const double r = busStats(s0, vw, true, g0, ramp, s0);
+                    if (r > targetNew) lo = mid; else hi = mid;
+                }
+                const float g0 = (float)std::pow(10.0, -0.5 * (lo + hi) / 20.0);
+                for (int ti : { kVocal, kVocalAir })
+                {
+                    auto& buf = tr[(size_t)ti].buf;
+                    const int bn = juce::jmin(N, buf.getNumSamples());
+                    const int len = juce::jmin(ramp, bn - s0);
+                    for (int ch = 0; ch < buf.getNumChannels(); ++ch)
+                    {
+                        float* ptr = buf.getWritePointer(ch) + s0;
+                        for (int k = 0; k < len; ++k)
+                        {
+                            const float t = (float)k / (float)juce::jmax(1, ramp - 1);
+                            ptr[k] *= g0 + (1.0f - g0) * smoothStep(t);
+                        }
+                    }
+                }
+                ++mr.vocalBoundarySmoothCount;
+            }
+        }
+        mixDownTracks(tr, mixL, mixR, N);
+        peak = 0.0f; sumSq = 0.0;
+        for (int n = 0; n < N; ++n)
+        {
+            const float l = mixL[(size_t)n], r = mixR[(size_t)n];
+            peak = juce::jmax(peak, juce::jmax(std::abs(l), std::abs(r)));
+            sumSq += (double)l * l + (double)r * r;
         }
         mr.finalPeakDb = gainToDb(peak);
         mr.finalRmsDb = gainToDb((float)std::sqrt(sumSq / juce::jmax(1, N * 2)));
@@ -3502,7 +3596,7 @@ std::map<juce::String, juce::AudioBuffer<float>> stems;
         {
             if (B.type == "drop") return 0;
             if (A.type == "drop" && B.type == "ethereal") return 0;          // Drop→Ethereal 改由空灵段尾音承接，不再硬淡出留真空
-            if (A.type == "ethereal" && B.type == "build") return beatSamples; // 空灵→Build：1 拍等功率交叉淡化（湿尾音淡出 / 干声淡入）
+            if (A.type == "ethereal" && B.type == "build") return beatSamples * 2; // 空灵→Build：2 拍等功率交叉淡化（湿尾音淡出 / 干声淡入）
             if (A.type == "ethereal" || B.type == "ethereal") return beatSamples / 2;
             if (A.type == "intro" && B.type == "groove") return beatSamples;
             if (A.type == "groove" && B.type == "build") return beatSamples;
@@ -3521,6 +3615,23 @@ std::map<juce::String, juce::AudioBuffer<float>> stems;
             const bool allowPre = (B.type == "intro" || B.type == "groove" || B.type == "build" || B.type == "outro")
                 && (A.type != "ethereal" || B.type == "build");
             xfIn[i + 1] = allowPre ? juce::jmax(0, xf) : 0;
+        }
+        // 2.9.1：有些段落的源起点就在 0（例如短素材 Groove 从第 0 小节开始），无法向前预卷采样。
+        // 此时改用“前段尾音只做 30ms 防爆音收口 + 后段段首 35ms 平滑淡入”，避免前段淡到静音后后段瞬间顶满造成 30dB+ 跳变，
+        // 也避免长淡出/长淡入在边界叠成能量真空；进入 Groove 前另加短 riser/反向镲/crash 做听感引导。
+        std::vector<int> preActual(plan.size(), 0), postFadeIn(plan.size(), 0), shortOutFade(plan.size(), 0);
+        for (size_t i = 1; i < plan.size(); ++i)
+            preActual[i] = juce::jlimit(0, juce::jmax(0, juce::jmin(secPos[i].srcStart, secPos[i].dstStart)), xfIn[i]);
+        for (size_t i = 0; i + 1 < plan.size(); ++i)
+        {
+            if (xfOut[i] <= 0) continue;
+            if (preActual[i + 1] < xfOut[i] / 2)
+            {
+                // 无预卷空间时无法做“边界前重叠”，改用 30ms 防爆音收口 + 35ms 段首淡入（配合 riser/反向镲与 crash），
+                // 避免长淡出/长淡入在边界叠成能量真空或电平落差。
+                shortOutFade[i] = juce::jmin(xfOut[i], (int)std::llround(0.03 * kRemixSr));
+                postFadeIn[i + 1] = juce::jmin(secPos[i + 1].n / 3, (int)std::llround(0.035 * kRemixSr));
+            }
         }
         int lastEtherealIndex = -1;
         for (size_t i = 0; i < plan.size(); ++i)
@@ -3586,7 +3697,14 @@ std::map<juce::String, juce::AudioBuffer<float>> stems;
             };
             auto boundaryFadeOut = [&](double fallbackSec) -> int
             {
-                return outXf > 0 ? outXf : juce::jmax(1, (int)std::llround(fallbackSec * kRemixSr));
+                if (outXf > 0)
+                {
+                    // 无预卷余量时改用 30ms 短防爆音收口，避免前段淡成静音造成边界能量凹谷/大跳变
+                    if (pi < shortOutFade.size() && shortOutFade[pi] > 0)
+                        return shortOutFade[pi];
+                    return outXf;
+                }
+                return juce::jmax(1, (int)std::llround(fallbackSec * kRemixSr));
             };
 
             if (p.type == "intro")
@@ -3604,6 +3722,17 @@ std::map<juce::String, juce::AudioBuffer<float>> stems;
             else if (p.type == "groove")
             {
                 const int fo = boundaryFadeOut(0.02);
+                // 2.9.1：进入 Groove 前加短 riser + 反向镲 + 轻 crash，给段首一个自然“吸气”而不是干硬切入
+                if (pi > 0)
+                {
+                    const int lead = juce::jmin(dstStart, beatSamples * 2);
+                    if (lead > 32)
+                    {
+                        addRiser(tr[kFx].buf, dstStart - lead, lead, kRemixSr, 0.22f, 701u + (juce::uint32)pi);
+                        addReverseCymbal(tr[kFx].buf, dstStart, lead, kRemixSr, 0.30f, 711u + (juce::uint32)pi);
+                        addCrash(tr[kFx].buf, dstStart, kRemixSr, 0.12f, 721u + (juce::uint32)pi, 0.85, 6.2);
+                    }
+                }
                 copyX(kVocal, vocalSrc, 0.94f, pre, fo);
                 copyX(kBass, bassSrc, 0.86f, pre, fo);
                 copyX(kOther, otherSrc, 0.88f, pre, fo);
@@ -3727,6 +3856,26 @@ std::map<juce::String, juce::AudioBuffer<float>> stems;
                     copySliceEq(tr[kDrums].buf, drumSrc, srcStart, dstStart, n, 0.80f, kRemixSr, pre, juce::jmin(n / 2, (int)std::llround(fadeOut * 0.72 * kRemixSr)));
                 addCrash(tr[kFx].buf, dstStart, kRemixSr, 0.20f, 601u + (juce::uint32)pi, 1.0, 4.8);
             }
+            // 2.9.1：无预卷余量的段落入口做 35ms 防爆音平滑淡入，与前段 30ms 短收口共同避免静音缝隙
+            if (pi < postFadeIn.size() && postFadeIn[pi] > 0)
+            {
+                const int pf = juce::jmin(postFadeIn[pi], totalSamples - dstStart);
+                if (pf > 32)
+                {
+                    for (int ti = 1; ti < kTrackCount; ++ti)
+                    {
+                        auto& buf = tr[(size_t)ti].buf;
+                        const int bn = juce::jmin(totalSamples, buf.getNumSamples());
+                        const int len = juce::jmin(pf, bn - dstStart);
+                        for (int ch = 0; ch < buf.getNumChannels(); ++ch)
+                        {
+                            float* ptr = buf.getWritePointer(ch) + dstStart;
+                            for (int k = 0; k < len; ++k)
+                                ptr[k] *= smoothStep((float)(k + 1) / (float)pf);
+                        }
+                    }
+                }
+            }
         }
 
         // 合成层相对电平
@@ -3734,7 +3883,8 @@ std::map<juce::String, juce::AudioBuffer<float>> stems;
         scaleBufferDown(tr[kFx].buf, 0.88f);
         if (cancelled()) { result.cancelled = true; return fail("已取消", 4, 0.88f); }
         em.progress(4, kSteps, 1.0f, 0.88f, "渲染多轨音频", "全部 " + juce::String((int)plan.size()) + " 个段落渲染完成，进入分段响度与母带处理…", 1, true,
-                    "多轨离线渲染完成：" + juce::String(totalSamples) + " 采样点 / " + fmtDuration(remixDurationSec) + "，开始分段响度 / 侧链 / 母带链处理");
+                    "多轨离线渲染完成：" + juce::String(totalSamples) + " 采样点 / " + fmtDuration(remixDurationSec)
+                        + "；2.9.1 过渡处理：等功率交叉淡化 + 无预卷段尾首防爆音短收口/短淡入 + Groove 前短 riser/反向镲；开始分段响度 / 侧链 / 母带链与人声入口平滑处理");
 
         // 分段响度目标 + 侧链闪避 + 2:1 总线压缩 + 前视限幅（-1 dBFS）
         std::vector<MixSectionRange> mixRanges;
@@ -3772,7 +3922,8 @@ std::map<juce::String, juce::AudioBuffer<float>> stems;
                         + juce::String(-master.sidechainDepthDb, 1) + " dB；总线压缩最大 GR " + juce::String(master.compMaxGrDb, 1)
                         + " dB；前视限幅最大 GR " + juce::String(master.limMaxGrDb, 1) + " dB（ceiling -1 dBFS）；整体 "
                         + juce::String(master.finalLufs, 1) + " LUFS / RMS " + juce::String(master.finalRmsDb, 1)
-                        + " dBFS / 峰值 " + juce::String(master.finalPeakDb, 2) + " dBFS");
+                        + " dBFS / 峰值 " + juce::String(master.finalPeakDb, 2) + " dBFS；边界人声入口平滑 "
+                        + juce::String(master.vocalBoundarySmoothCount) + " 处");
         em.progress(4, kSteps, 1.0f, 0.887f, "渲染多轨音频", "分段响度实测完成", 0, true,
                     "分段响度实测：" + sectionMetricText);
 
