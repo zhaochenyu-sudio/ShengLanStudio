@@ -6,7 +6,7 @@
 namespace sl
 {
     static const char* kAppName = "声澜 Studio";
-    static const char* kAppVersion = "2.9.0";
+    static const char* kAppVersion = "3.0.1";
     static const char* kProjectExtension = "aistudio";
 
     struct MidiNote

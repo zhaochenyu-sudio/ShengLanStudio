@@ -16,6 +16,7 @@ namespace sl::ui
         bool addDrumLayer = true;
         bool refineWhisper = false;     // 2.9.0-2：可选 Whisper 整句边界精修（默认关）
         bool useGpu = false;            // 2.9.0-3：可选 DirectML GPU 分轨（默认关，失败自动回退 CPU）
+        bool useSpecialistModel = true; // 3.0：内置专项大模型分析段落/情绪/转场（默认开）
     };
 
     struct RemixJobResult
@@ -28,6 +29,8 @@ namespace sl::ui
         double bpmConfidence = 0.0;
         double durationSec = 0.0;
         int trackCount = 0, clipCount = 0;
+        bool specialistUsed = false;
+        juce::String specialistSummary;
         juce::File projectFile, logFile, planFile;
     };
 
@@ -57,6 +60,7 @@ namespace sl::ui
         juce::ToggleButton drumLayerBtn { "节奏感弱时 AI 重写整套架子鼓（强节奏保留原曲）" };
         juce::ToggleButton whisperBtn { "精修切点：Whisper 识别整句边界（默认关，CPU 约 30–60 秒，结果缓存）" };
         juce::ToggleButton gpuBtn { "GPU 加速分轨：DirectML（默认关；无显卡或失败时自动回退 CPU）" };
+        juce::ToggleButton specialistBtn { "内置专项大模型分析段落/情绪/转场（推荐，失败自动回退规则）" };
         juce::Label statusLabel;
         juce::TextButton startBtn { "开始 DJ Remix" };
         juce::TextButton cancelBtn { "取消" };

@@ -13,6 +13,7 @@
 #include "VstHost.h"
 #include "MidiControl.h"
 #include "DjRemix.h"
+#include "AudioAnalysis.h"
 #include "LocalComposer.h"
 #include <thread>
 #include <cstdlib>
@@ -44,7 +45,7 @@ class ShengLanApplication : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "声澜 Studio"; }
-    const juce::String getApplicationVersion() override { return "2.9.0"; }
+    const juce::String getApplicationVersion() override { return sl::kAppVersion; }
     bool moreThanOneInstanceAllowed() override { return true; }
 
     class MainWindow : public juce::DocumentWindow
@@ -1471,6 +1472,7 @@ public:
             req.addDrumLayer = getBool("addDrumLayer", true);
             req.refineWhisper = getBool("refineWhisper", false);
             req.useGpu = getBool("useGpu", false);
+            req.useSpecialistModel = getBool("useSpecialistModel", true);
             req.useStemCache = getBool("useStemCache", true);
             req.cacheDir = juce::File(getStr("cacheDir"));
             req.outputDir = outputDir; req.logDir = logDir;
@@ -1511,6 +1513,8 @@ public:
             o.setProperty("logFile", res.logFile.getFullPathName());
             o.setProperty("planFile", res.planFile.getFullPathName());
             o.setProperty("preset", res.preset);
+            o.setProperty("specialistUsed", res.specialistUsed);
+            o.setProperty("specialistSummary", res.specialistSummary);
             writeResult(o);
         }
         catch (const std::exception& e)
@@ -1799,6 +1803,8 @@ public:
         lines.add("bpm=" + juce::String(res.bpm, 2) + " conf=" + juce::String(res.bpmConfidence, 3));
         lines.add("title=" + res.title);
         lines.add("summary=" + res.summary);
+        lines.add("specialistUsed=" + juce::String((int)res.specialistUsed));
+        lines.add("specialistSummary=" + res.specialistSummary);
         lines.add("sections=" + juce::String((int)res.sections.size()) + " tracks=" + juce::String(res.trackCount) + " clips=" + juce::String(res.clipCount));
         lines.add("project=" + res.projectFile.getFullPathName());
         lines.add("log=" + res.logFile.getFullPathName());
@@ -1810,8 +1816,38 @@ public:
         return true;
     }
 
+    // 开发期命令行自检：--debug-stage-analysis <wav> <out.txt>
+    bool runDebugStageAnalysis(const juce::String& commandLine)
+    {
+        auto args = juce::StringArray::fromTokens(commandLine, " ", "\"");
+        args.removeEmptyStrings();
+        const int idx = args.indexOf("--debug-stage-analysis");
+        if (idx < 0 || idx + 2 >= args.size()) return false;
+        sl::TrackClipRef ref;
+        ref.file = juce::File(args[idx + 1].unquoted());
+        ref.gain = 1.0;
+        const auto res = sl::analyzeTrackAudio({ ref }, 120.0, true);
+        juce::String t;
+        t << "ok=" << (int)res.ok << "\n";
+        t << "summary=" << res.summary << "\n";
+        t << "durationSec=" << juce::String(res.durationSec, 2) << "\n";
+        t << "bpm=" << juce::String(res.bpm, 2) << " conf=" << juce::String(res.bpmConfidence, 3) << "\n";
+        t << "rmsDb=" << juce::String(res.rmsDb, 2) << " peakDb=" << juce::String(res.peakDb, 2) << "\n";
+        t << "energy=" << juce::String(res.energy, 3) << " vocal=" << juce::String(res.vocalActivity, 3)
+          << " brightness=" << juce::String(res.brightness, 3) << "\n";
+        t << "error=" << res.error << "\n";
+        juce::File out(args[idx + 2].unquoted());
+        out.getParentDirectory().createDirectory();
+        out.replaceWithText(t);
+        quit();
+        return true;
+    }
+
     void initialise(const juce::String& commandLine) override
     {
+        if (commandLine.contains("--debug-stage-analysis")
+            && runDebugStageAnalysis(commandLine))
+            return;
         if (commandLine.contains("--debug-shot"))
         {
             auto args = juce::StringArray::fromTokens(commandLine, " ", "\"");

@@ -1,5 +1,5 @@
 ﻿cmake_minimum_required(VERSION 3.22)
-project(ShengLanStudio VERSION 2.9.0 LANGUAGES C CXX)
+project(ShengLanStudio VERSION 3.0.1 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -13,7 +13,7 @@ set(ORT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/onnxruntime/onnxruntime-win
 juce_add_gui_app(ShengLanStudio
     PRODUCT_NAME "声澜 Studio"
     COMPANY_NAME "ShengLan Studio"
-    VERSION 2.9.0
+    VERSION 3.0.1
     BUNDLE_ID studio.shenglan.v2
 )
 
@@ -36,12 +36,16 @@ target_sources(ShengLanStudio PRIVATE
     Source/DjRemix.cpp
     Source/AudioEngine.h
     Source/AudioEngine.cpp
+    Source/AudioAnalysis.h
+    Source/AudioAnalysis.cpp
     Source/VstHost.h
     Source/VstHost.cpp
     Source/AiMixer.h
     Source/AiMixer.cpp
     Source/MidiControl.h
     Source/MidiControl.cpp
+    Source/SpecialistRuntime.h
+    Source/SpecialistRuntime.cpp
     Source/Exporter.h
     Source/Exporter.cpp
     Source/UI/Theme.h
@@ -58,6 +62,8 @@ target_sources(ShengLanStudio PRIVATE
     Source/UI/DeviceChain.cpp
     Source/UI/RemixUi.h
     Source/UI/RemixUi.cpp
+    Source/UI/StageMode.h
+    Source/UI/StageMode.cpp
     Source/UI/MainComponent.h
     Source/UI/MainComponent.cpp
 )
@@ -81,10 +87,10 @@ target_compile_definitions(ShengLanStudio PRIVATE
     JUCE_WASAPI=1
     JUCE_DIRECTSOUND=1
     JUCE_APPLICATION_NAME_STRING="声澜 Studio"
-    JUCE_APPLICATION_VERSION_STRING="2.9.0"
+    JUCE_APPLICATION_VERSION_STRING="3.0.1"
     NOMINMAX
     _CRT_SECURE_NO_WARNINGS
-    SHENGLAN_VERSION="2.9.0"
+    SHENGLAN_VERSION="3.0.1"
 )
 
 if(MSVC)
@@ -128,4 +134,11 @@ add_custom_command(TARGET ShengLanStudio POST_BUILD
 )
 
 set_property(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT ShengLanStudio)
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/Models/specialist")
+    add_custom_command(TARGET ShengLanStudio POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:ShengLanStudio>/models/specialist"
+        COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/Models/specialist" "$<TARGET_FILE_DIR:ShengLanStudio>/models/specialist"
+    )
+endif()
 

@@ -96,6 +96,7 @@ namespace sl::ui
         style(audioBtn, panel2());
         style(djRemixBtn, panel2(), accent().withAlpha(0.40f));
         style(aiLogBtn, panel2());
+        style(stageModeBtn, panel2(), accent2().withAlpha(0.42f));
         arrViewBtn.setToggleState(true, juce::dontSendNotification);
 
         bpmLabel.setEditable(false, true, false);
@@ -154,6 +155,7 @@ namespace sl::ui
         audioBtn.onClick = [this] { openAudioSettings(); };
         djRemixBtn.onClick = [this] { openDjRemixDialog(); };
         aiLogBtn.onClick = [this] { openAiLogs(); };
+        stageModeBtn.onClick = [this] { openStageMode(); };
 
         arrangement.onStatus = [this](const juce::String& s) { setStatus(s); };
         arrangement.onProjectEdited = [this]
@@ -854,7 +856,8 @@ namespace sl::ui
         exportBtn.setBounds(ax, ay, 54, ah); ax += 54 + gap;
         audioBtn.setBounds(ax, ay, 76, ah); ax += 76 + gap;
         djRemixBtn.setBounds(ax, ay, 90, ah); ax += 90 + gap;
-        aiLogBtn.setBounds(ax, ay, 72, ah);
+        aiLogBtn.setBounds(ax, ay, 72, ah); ax += 72 + gap;
+        stageModeBtn.setBounds(ax, ay, 90, ah);
 
         const int contentY = kTopH;
         const int contentH = juce::jmax(10, h - kTopH - kStatusH);
@@ -1935,8 +1938,9 @@ namespace sl::ui
                 if (ok)
                 {
                     setStatus("DJ Remix 完成：" + r.title + " · " + juce::String(r.trackCount) + " 轨 / "
-                              + juce::String(r.clipCount) + " Clip · " + juce::String(r.bpm, 2) + " BPM · "
-                              + juce::String::fromUTF8("已载入编曲视图，可人工微调并另存为 .aistudio"));
+                              + juce::String(r.clipCount) + " Clip · " + juce::String(r.bpm, 2) + " BPM"
+                              + (r.specialistUsed ? juce::String::fromUTF8(" · 专项大模型已分析段落与转场") : juce::String::fromUTF8(" · 规则引擎回退"))
+                              + juce::String::fromUTF8(" · 已载入编曲视图，可人工微调并另存为 .aistudio"));
                     arrangement.repaint();
                 }
                 else
@@ -1954,13 +1958,24 @@ namespace sl::ui
             };
             remixController->start(cfg, project, store, this, selectedTrack);
         };
-        showDialog(this, "DJ Remix · AI 自动混音", dlg, 640, 560);
+        showDialog(this, "DJ Remix · AI 自动混音", dlg, 640, 596);
     }
 
     void MainComponent::openAiLogs()
     {
         auto* dlg = new RemixLogDialog(store);
         showDialog(this, "AI 操作日志 · DJ Remix", dlg, 840, 560);
+    }
+
+    void MainComponent::openStageMode()
+    {
+        if (!loaded)
+        {
+            setStatus("请先载入或新建一个工程，再进入傻瓜舞台模式");
+            return;
+        }
+        auto* dlg = new StageModePanel(store, engine, project);
+        showDialog(this, "傻瓜舞台模式 · 无硬件流程图演出", dlg, 1180, 720);
     }
 
     // ============================== AI ==============================

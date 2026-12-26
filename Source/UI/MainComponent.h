@@ -13,6 +13,7 @@
 #include "Panels.h"
 #include "DeviceChain.h"
 #include "RemixUi.h"
+#include "StageMode.h"
 
 namespace sl::ui
 {
@@ -108,6 +109,7 @@ namespace sl::ui
         juce::TextButton audioBtn { "音频设置" };
         juce::TextButton djRemixBtn { "DJ Remix" };
         juce::TextButton aiLogBtn { "AI 日志" };
+        juce::TextButton stageModeBtn { "傻瓜舞台" };
 
         ArrangementView arrangement;
         ClipEditor clipEditor;
@@ -166,6 +168,7 @@ namespace sl::ui
         void openAudioSettings();
         void openDjRemixDialog();
         void openAiLogs();
+        void openStageMode();
         void addVstPlugin(const juce::PluginDescription& desc, bool asInstrument);
         void applyGenerated(ComposeResult res);
         void applySplitResult(SplitResult res);

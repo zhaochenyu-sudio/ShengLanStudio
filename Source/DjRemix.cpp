@@ -1,4 +1,5 @@
 ﻿#include "DjRemix.h"
+#include "SpecialistRuntime.h"
 #include <array>
 #include <cmath>
 #include <algorithm>
@@ -3922,8 +3923,281 @@ std::map<juce::String, juce::AudioBuffer<float>> stems;
         // ---------------- Step 2: 小节级结构识别 / 段落选源 / 配方规划 ----------------
         em.progress(2, kSteps, 0.05f, 0.58f, "识别段落与情绪曲线", "扫描全曲小节特征与小节边界新颖度…", 0, true,
                     "扫描全曲 " + juce::String(nBars) + " 小节分轨特征（能量 / 人声 / 鼓组 / 贝斯 / 伴奏 / 起音），进行小节级结构识别…");
-        const BarStructureAnalysis structure = analyzeBarStructure(stereo, stemVocals, stemDrums, stemBass, stemOther,
-                                                                   analysis, rhythm, mainBars, buildBars, kRemixSr);
+        BarStructureAnalysis structure = analyzeBarStructure(stereo, stemVocals, stemDrums, stemBass, stemOther,
+                                                             analysis, rhythm, mainBars, buildBars, kRemixSr);
+
+        // ---------------- Step 2A: 内置专项大模型分析段落、情绪与转场 ----------------
+        struct AiRemixSection
+        {
+            juce::String id, role, emotion;
+            int startBar = 0, endBar = 0;
+            double startSec = 0.0, endSec = 0.0, energy = 0.0, vocal = 0.0, confidence = 0.0;
+        };
+        struct AiRemixTransition
+        {
+            juce::String from, to, type, fx, reason;
+            double intensity = 0.0;
+            int crossfadeMs = 0;
+        };
+        bool aiUsed = false;
+        juce::String aiSummary, aiError;
+        std::vector<AiRemixSection> aiSections;
+        std::vector<AiRemixTransition> aiTransitions;
+        int aiAnchorsApplied = 0;
+        double aiRequestMs = 0.0;
+        if (request.useSpecialistModel)
+        {
+            const double t0 = juce::Time::getMillisecondCounterHiRes();
+            const double barDur = 4.0 * analysis.beatSec;
+            SpecialistRuntime rt;
+            if (!rt.isAvailable())
+            {
+                aiError = "未找到内置专项模型";
+            }
+            else
+            {
+                em.progress(2, kSteps, 0.50f, 0.61f, "识别段落与情绪曲线",
+                            "内置专项大模型正在分析段落、情绪曲线与转场…", 0, true,
+                            "调用内置专项模型 shenglan-specialist-1.5b（remix_arrangement）：输入 "
+                                + juce::String(nBars) + " 小节能量摘要与候选边界…");
+                auto energyAt = [&](int b0, int b1) -> double
+                {
+                    double s = 0.0; int cnt = 0;
+                    for (int b = juce::jmax(0, b0); b < juce::jmin(nBars, b1); ++b)
+                    {
+                        s += (b < (int)analysis.barEnergy.size() ? (double)analysis.barEnergy[(size_t)b] : 0.0);
+                        ++cnt;
+                    }
+                    return cnt > 0 ? juce::jlimit(0.05, 1.0, s / (double)cnt) : 0.5;
+                };
+                double maxVocalRms = 1.0e-9;
+                if (hasVocals && stemVocals != nullptr)
+                {
+                    for (int b = 0; b < nBars; ++b)
+                    {
+                        const int s0 = juce::jlimit(0, stemVocals->getNumSamples(),
+                            (int)std::llround((analysis.beat0Sec + (double)b * barDur) * kRemixSr));
+                        const int len = juce::jmin(stemVocals->getNumSamples() - s0, (int)std::llround(barDur * kRemixSr));
+                        if (len > 0) maxVocalRms = juce::jmax(maxVocalRms, (double)rangeRms(*stemVocals, s0, len));
+                    }
+                }
+                auto vocalAt = [&](int b0, int b1) -> double
+                {
+                    if (!hasVocals || stemVocals == nullptr) return 0.0;
+                    double s = 0.0; int cnt = 0;
+                    for (int b = juce::jmax(0, b0); b < juce::jmin(nBars, b1); ++b)
+                    {
+                        const int s0 = juce::jlimit(0, stemVocals->getNumSamples(),
+                            (int)std::llround((analysis.beat0Sec + (double)b * barDur) * kRemixSr));
+                        const int len = juce::jmin(stemVocals->getNumSamples() - s0, (int)std::llround(barDur * kRemixSr));
+                        if (len > 0) { s += rangeRms(*stemVocals, s0, len); ++cnt; }
+                    }
+                    return cnt > 0 ? juce::jlimit(0.0, 1.0, s / (double)cnt / maxVocalRms) : 0.0;
+                };
+
+                auto* input = new juce::DynamicObject();
+                input->setProperty("title", request.sourceName.isNotEmpty() ? request.sourceName : juce::String("未命名音频"));
+                input->setProperty("bpm", (int)std::llround(analysis.bpm));
+                input->setProperty("bars", nBars);
+                input->setProperty("time_signature", "4/4");
+                input->setProperty("duration_sec", std::round(sourceDuration * 100.0) / 100.0);
+                input->setProperty("bar_duration_sec", std::round(barDur * 10000.0) / 10000.0);
+                input->setProperty("has_vocals", hasVocals);
+                juce::Array<juce::var> es;
+                const int summaryCount = 5;
+                for (int k = 0; k < summaryCount; ++k)
+                {
+                    const int b0 = (int)std::floor((double)k * nBars / summaryCount);
+                    const int b1 = juce::jmax(b0 + 1, (int)std::floor((double)(k + 1) * nBars / summaryCount));
+                    const double e = energyAt(b0, b1);
+                    auto* eo = new juce::DynamicObject();
+                    eo->setProperty("start_bar", b0 + 1);
+                    eo->setProperty("end_bar", juce::jmin(nBars, b1));
+                    eo->setProperty("energy", std::round(e * 100.0) / 100.0);
+                    eo->setProperty("vocal_activity", std::round(vocalAt(b0, b1) * 100.0) / 100.0);
+                    eo->setProperty("rms_db", std::round((-30.0 + 24.0 * e) * 100.0) / 100.0);
+                    eo->setProperty("brightness", std::round(juce::jlimit(0.12, 0.9, 0.25 + 0.55 * e) * 100.0) / 100.0);
+                    es.add(juce::var(eo));
+                }
+                input->setProperty("energy_summary", es);
+                juce::Array<juce::var> lyrics;
+                if (hasVocals)
+                {
+                    // 未启用 ASR 时没有真实歌词文本：用人声乐句时标占位，让模型能按时间轴识别人声窗口。
+                    const int lineCount = 4;
+                    for (int k = 0; k < lineCount; ++k)
+                    {
+                        double st = 0.12 * sourceDuration + (double)k * 0.20 * sourceDuration;
+                        if (phraseMap.valid && !phraseMap.valleys.empty())
+                        {
+                            const auto& v = phraseMap.valleys[(size_t)((k * (int)phraseMap.valleys.size()) / lineCount)];
+                            st = v.centerSec;
+                        }
+                        st = juce::jlimit(0.0, juce::jmax(0.0, sourceDuration - 0.6), st);
+                        const double en = juce::jmin(sourceDuration - 0.05, st + 1.7 * barDur);
+                        if (en - st < 0.5) continue;
+                        auto* lo = new juce::DynamicObject();
+                        lo->setProperty("start_sec", std::round(st * 100.0) / 100.0);
+                        lo->setProperty("end_sec", std::round(en * 100.0) / 100.0);
+                        lo->setProperty("text", juce::String::fromUTF8("（人声乐句）"));
+                        lyrics.add(juce::var(lo));
+                    }
+                }
+                input->setProperty("lyric_lines", lyrics);
+                juce::Array<juce::var> cands;
+                {
+                    const int step = juce::jmax(1, nBars / 8);
+                    for (int b = step; b < nBars - 1; b += step)
+                        cands.add(std::round((analysis.beat0Sec + (double)b * barDur) * 100.0) / 100.0);
+                    if (cands.isEmpty() && nBars >= 4)
+                        cands.add(std::round((analysis.beat0Sec + (double)(nBars / 2) * barDur) * 100.0) / 100.0);
+                }
+                input->setProperty("candidate_boundaries_sec", cands);
+                const auto inputJson = juce::JSON::toString(juce::var(input), true);
+                juce::String outText, reqErr;
+                const bool reqOk = rt.requestPlan("remix_arrangement", inputJson, outText, reqErr);
+                aiRequestMs = juce::Time::getMillisecondCounterHiRes() - t0;
+                if (!reqOk)
+                {
+                    aiError = reqErr.isNotEmpty() ? reqErr : juce::String("专项模型无响应");
+                }
+                else
+                {
+                    auto parsed = juce::JSON::parse(outText);
+                    auto* secArr = parsed.getProperty("sections", juce::var()).getArray();
+                    if (secArr == nullptr || secArr->isEmpty())
+                    {
+                        aiError = "专项模型返回结构不符合预期";
+                    }
+                    else
+                    {
+                        static const juce::StringArray allowedRoles { "intro", "verse", "pre_chorus", "chorus", "bridge", "ethereal", "instrumental", "outro" };
+                        for (auto& v : *secArr)
+                        {
+                            AiRemixSection s;
+                            s.role = v.getProperty("role", juce::var()).toString().toLowerCase();
+                            if (!allowedRoles.contains(s.role)) continue;
+                            s.id = v.getProperty("id", juce::var()).toString();
+                            s.emotion = v.getProperty("emotion", juce::var()).toString();
+                            s.startSec = juce::jlimit(0.0, sourceDuration, (double)v.getProperty("start_sec", 0.0));
+                            s.endSec = juce::jlimit(0.0, sourceDuration, (double)v.getProperty("end_sec", 0.0));
+                            if (s.endSec <= s.startSec + 0.25) continue;
+                            s.startBar = juce::jlimit(0, nBars, (int)std::llround((s.startSec - analysis.beat0Sec) / barDur));
+                            s.endBar = juce::jlimit(0, nBars, (int)std::llround((s.endSec - analysis.beat0Sec) / barDur));
+                            if (s.endBar <= s.startBar) s.endBar = juce::jmin(nBars, s.startBar + 1);
+                            s.energy = (double)v.getProperty("energy", 0.5);
+                            s.vocal = (double)v.getProperty("vocal_intensity", 0.0);
+                            s.confidence = (double)v.getProperty("confidence", 0.0);
+                            if (s.id.isEmpty()) s.id = "s" + juce::String((int)aiSections.size() + 1);
+                            aiSections.push_back(s);
+                        }
+                        std::sort(aiSections.begin(), aiSections.end(), [](const AiRemixSection& a, const AiRemixSection& b) { return a.startSec < b.startSec; });
+                        if (auto* trArr = parsed.getProperty("transitions", juce::var()).getArray())
+                        {
+                            for (auto& v : *trArr)
+                            {
+                                AiRemixTransition tr;
+                                tr.from = v.getProperty("from_section", juce::var()).toString();
+                                tr.to = v.getProperty("to_section", juce::var()).toString();
+                                bool fromOk = false, toOk = false;
+                                for (const auto& sec : aiSections)
+                                {
+                                    if (sec.id == tr.from) fromOk = true;
+                                    if (sec.id == tr.to) toOk = true;
+                                }
+                                if (!fromOk || !toOk) continue; // 丢弃模型幻觉出的不存在段落引用
+                                tr.type = v.getProperty("type", juce::var()).toString();
+                                tr.reason = v.getProperty("reason", juce::var()).toString();
+                                tr.intensity = (double)v.getProperty("intensity", 0.5);
+                                tr.crossfadeMs = juce::jlimit(60, 800, (int)v.getProperty("crossfade_ms", 260));
+                                if (auto* fxArr = v.getProperty("fx", juce::var()).getArray())
+                                {
+                                    for (const auto& fxItem : *fxArr)
+                                    {
+                                        const auto fxStr = fxItem.toString();
+                                        if (fxStr.isEmpty()) continue;
+                                        if (tr.fx.isNotEmpty()) tr.fx << ", ";
+                                        tr.fx << fxStr;
+                                    }
+                                }
+                                aiTransitions.push_back(tr);
+                            }
+                        }
+                        if (aiSections.size() >= 2)
+                        {
+                            aiUsed = true;
+                            struct AnchorPick { int start = -1, len = 0; };
+                            auto roleSpan = [&](const juce::String& role, int which) -> AnchorPick
+                            {
+                                AnchorPick p;
+                                int seen = 0;
+                                for (const auto& s : aiSections)
+                                {
+                                    if (s.role != role) continue;
+                                    if (seen == which)
+                                    {
+                                        const int len = juce::jlimit(2, mainBars, s.endBar - s.startBar);
+                                        const int st = juce::jlimit(0, juce::jmax(0, nBars - len), s.startBar);
+                                        p.start = st; p.len = len; return p;
+                                    }
+                                    ++seen;
+                                }
+                                return p;
+                            };
+                            AnchorPick c1 = roleSpan("chorus", 0);
+                            if (c1.start >= 1)
+                            {
+                                structure.chorus1Start = c1.start;
+                                structure.chorus1Len = c1.len;
+                                structure.chorus1Energy = windowMean(analysis.barEnergy, c1.start, mainBars);
+                                structure.chorus1Vocal = vocalAt(c1.start, mainBars);
+                                ++aiAnchorsApplied;
+                            }
+                            AnchorPick c2 = roleSpan("chorus", 1);
+                            if (c2.start >= 1)
+                            {
+                                structure.chorus2Start = c2.start;
+                                structure.chorus2Reused = false;
+                                structure.chorus2Energy = windowMean(analysis.barEnergy, c2.start, mainBars);
+                                structure.chorus2Vocal = vocalAt(c2.start, mainBars);
+                                ++aiAnchorsApplied;
+                            }
+                            else
+                            {
+                                structure.chorus2Start = structure.chorus1Start;
+                                structure.chorus2Reused = true;
+                            }
+                            AnchorPick vp = roleSpan("verse", 0);
+                            if (vp.start >= 1) { structure.verseStart = vp.start; structure.verseEnergy = windowMean(analysis.barEnergy, vp.start, mainBars); structure.verseVocal = vocalAt(vp.start, mainBars); ++aiAnchorsApplied; }
+                            AnchorPick bp = roleSpan("ethereal", 0);
+                            if (bp.start < 1) bp = roleSpan("bridge", 0);
+                            if (bp.start >= 1) { structure.bridgeStart = bp.start; structure.bridgeEnergy = windowMean(analysis.barEnergy, bp.start, mainBars); structure.bridgeVocal = vocalAt(bp.start, mainBars); ++aiAnchorsApplied; }
+                            AnchorPick op = roleSpan("outro", 0);
+                            if (op.start >= 1) { structure.outroStart = op.start; ++aiAnchorsApplied; }
+                            structure.build1Start = juce::jlimit(0, juce::jmax(0, nBars - buildBars), structure.chorus1Start - buildBars);
+                            structure.build2Start = juce::jlimit(0, juce::jmax(0, nBars - buildBars), structure.chorus2Start - buildBars);
+                            structure.summary << juce::String::fromUTF8("；专项大模型：") << (int)aiSections.size()
+                                << juce::String::fromUTF8(" 段 / ") << (int)aiTransitions.size()
+                                << juce::String::fromUTF8(" 个转场，写入 ") << aiAnchorsApplied << juce::String::fromUTF8(" 个段落锚点");
+                            aiSummary = "专项模型完成：" + juce::String((int)aiSections.size()) + " 段 / "
+                                + juce::String((int)aiTransitions.size()) + " 个转场，" + juce::String(aiAnchorsApplied)
+                                + " 个锚点已采用（耗时 " + juce::String(aiRequestMs / 1000.0, 1) + "s）";
+                        }
+                        else
+                        {
+                            aiError = "专项模型返回有效段落不足";
+                        }
+                    }
+                }
+            }
+            if (aiUsed)
+                em.progress(2, kSteps, 0.55f, 0.615f, "识别段落与情绪曲线", aiSummary, 1, true,
+                            "专项模型编排分析：" + aiSummary);
+            else
+                em.progress(2, kSteps, 0.55f, 0.612f, "识别段落与情绪曲线",
+                            "专项模型不可用，已回退 DSP 规则分析", 2, true,
+                            "专项模型未采用：" + (aiError.isNotEmpty() ? aiError : juce::String("未启用")) + "；回退到 DSP 规则结构分析");
+        }
         peakStart = structure.chorus1Start;
         peakMean = windowMean(analysis.barEnergy, peakStart, mainBars);
         const int drop2Start = structure.chorus2Start;
@@ -3980,6 +4254,10 @@ std::map<juce::String, juce::AudioBuffer<float>> stems;
             bool altVocal = false, altOther = false;
             int diffLayers = 0;              // Drop2 相对 Drop1 不同的素材层数
             juce::String altLayers;
+            // 3.0 专项大模型：本段情绪/能量与入口转场建议（用于日志、计划 JSON 与交叉淡化参数）
+            juce::String aiEmotion, aiTransition, aiFx, aiReason;
+            int aiCrossfadeMs = 0;
+            double aiEnergy = -1.0, aiIntensity = 0.0;
         };
         std::vector<PlanSec> plan;
         int timelineBar = 0;
@@ -4263,6 +4541,91 @@ std::map<juce::String, juce::AudioBuffer<float>> stems;
                 && (scoreB.vocalScore >= scoreA.vocalScore - 3.0)
                 && (scoreB.vocalUnsafe <= scoreA.vocalUnsafe + 1);
             if (preferB) plan = planB; else plan = planA;
+            if (aiUsed && !plan.empty())
+            {
+                // 把大模型识别的情绪/能量写回段落，并按源小节边界匹配转场建议。
+                for (auto& p : plan)
+                {
+                    int bestOverlap = 0;
+                    for (const auto& s : aiSections)
+                    {
+                        const int ov = juce::jmax(0, juce::jmin(p.srcBar + p.lengthBars, s.endBar)
+                                                     - juce::jmax(p.srcBar, s.startBar));
+                        if (ov > bestOverlap)
+                        {
+                            bestOverlap = ov;
+                            p.aiEmotion = s.emotion;
+                            p.aiEnergy = s.energy;
+                        }
+                    }
+                }
+                for (size_t pi = 1; pi < plan.size(); ++pi)
+                {
+                    const int cutBar = plan[pi].srcBar;
+                    const juce::String targetType = plan[pi].type;
+                    juce::String wantRole;
+                    if (targetType == "groove") wantRole = "verse";
+                    else if (targetType == "build") wantRole = "pre_chorus";
+                    else if (targetType == "drop") wantRole = "chorus";
+                    else if (targetType == "ethereal") wantRole = "bridge";
+                    else if (targetType == "intro") wantRole = "intro";
+                    else if (targetType == "outro") wantRole = "outro";
+
+                    auto compatible = [&](const juce::String& trType) -> bool
+                    {
+                        if (targetType == "drop") return trType == "build_into_chorus" || trType == "drop_impact";
+                        if (targetType == "ethereal") return trType == "wash_to_ethereal" || trType == "soft_fade" || trType == "outro_tail" || trType == "phrase_crossfade";
+                        if (targetType == "outro") return trType == "outro_tail" || trType == "soft_fade" || trType == "phrase_crossfade";
+                        if (targetType == "build") return trType == "build_into_chorus" || trType == "phrase_crossfade" || trType == "soft_fade";
+                        return trType == "phrase_crossfade" || trType == "soft_fade" || trType == "outro_tail";
+                    };
+                    struct Cand { int dist = 1000; const AiRemixTransition* tr = nullptr; };
+                    Cand bestRole, bestCompat;
+                    for (const auto& tr : aiTransitions)
+                    {
+                        if (!compatible(tr.type)) continue;
+                        int fromEndBar = 0, toStartBar = 0;
+                        juce::String toRole;
+                        for (const auto& s : aiSections)
+                        {
+                            if (s.id == tr.from) fromEndBar = s.endBar;
+                            if (s.id == tr.to) { toStartBar = s.startBar; toRole = s.role; }
+                        }
+                        const int dist = std::abs(toStartBar - cutBar);
+                        const int dFrom = std::abs(fromEndBar - cutBar);
+                        const int effDist = juce::jmin(dist, dFrom);
+                        const bool roleMatch = (wantRole == "bridge") ? (toRole == "bridge" || toRole == "ethereal") : (!wantRole.isEmpty() && toRole == wantRole);
+                        if (roleMatch && effDist < bestRole.dist) { bestRole.dist = effDist; bestRole.tr = &tr; }
+                        if (effDist < bestCompat.dist) { bestCompat.dist = effDist; bestCompat.tr = &tr; }
+                    }
+                    const AiRemixTransition* pick = nullptr;
+                    if (bestRole.tr != nullptr) pick = bestRole.tr;
+                    else if (bestCompat.tr != nullptr && bestCompat.dist <= 2) pick = bestCompat.tr;
+                    if (pick != nullptr)
+                    {
+                        plan[pi].aiTransition = pick->type;
+                        plan[pi].aiCrossfadeMs = pick->crossfadeMs;
+                        plan[pi].aiFx = pick->fx;
+                        plan[pi].aiReason = pick->reason;
+                        plan[pi].aiIntensity = pick->intensity;
+                    }
+                }
+                juce::String trLog;
+                for (size_t pi = 1; pi < plan.size(); ++pi)
+                {
+                    const auto& p = plan[pi];
+                    if (p.aiTransition.isEmpty() && p.aiEmotion.isEmpty()) continue;
+                    if (trLog.isNotEmpty()) trLog << "；";
+                    trLog << plan[pi - 1].type << "→" << p.type;
+                    if (p.aiTransition.isNotEmpty()) trLog << "[" << p.aiTransition;
+                    if (p.aiTransition.isNotEmpty()) trLog << " " << p.aiCrossfadeMs << "ms]";
+                    if (p.aiReason.isNotEmpty()) trLog << " " << p.aiReason;
+                }
+                if (trLog.isNotEmpty())
+                    em.progress(2, kSteps, 0.82f, 0.622f, "识别段落与情绪曲线",
+                                "专项模型转场建议已接入：" + juce::String((int)aiTransitions.size()) + " 条", 0, true,
+                                "专项模型转场映射：" + trLog);
+            }
             arr.candidatePlans = 2;
             arr.selectedPlanIndex = preferB ? 1 : 0;
             arr.selectedPlanScore = preferB ? scoreB.total : scoreA.total;
@@ -4574,6 +4937,12 @@ std::map<juce::String, juce::AudioBuffer<float>> stems;
         {
             if (B.type == "drop") return 0;
             if (A.type == "drop" && B.type == "ethereal") return 0;          // Drop→Ethereal 改由空灵段尾音承接，不再硬淡出留真空
+            if (B.aiCrossfadeMs > 0 && B.type != "ethereal" && B.type != "outro"
+                && !(A.type == "ethereal" && B.type == "build"))
+            {
+                const int aiXf = (int)std::llround((double)juce::jlimit(60, 800, B.aiCrossfadeMs) * 0.001 * kRemixSr);
+                return juce::jlimit((int)std::llround(0.06 * kRemixSr), (int)std::llround(0.65 * kRemixSr), aiXf);
+            }
             if (A.type == "ethereal" && B.type == "build") return beatSamples * 2; // 空灵→Build：2 拍等功率交叉淡化（湿尾音淡出 / 干声淡入）
             if (A.type == "ethereal" || B.type == "ethereal") return beatSamples / 2;
             if (A.type == "intro" && B.type == "groove") return beatSamples;
@@ -5078,6 +5447,8 @@ std::map<juce::String, juce::AudioBuffer<float>> stems;
             + fmtDuration(remixDurationSec) + " · " + juce::String(result.trackCount) + " 轨 · " + juce::String(result.clipCount) + " 片段";
         result.summary = summary;
         result.title = baseProjectName;
+        result.specialistUsed = aiUsed;
+        result.specialistSummary = aiUsed ? aiSummary : aiError;
         const double mixPeak = dbToGain(master.finalPeakDb);
         const double mixRms = dbToGain(master.finalRmsDb);
         const juce::String drumModeStr = drumsRewritten ? "rewrite" : (rhythmStrong ? "preserve" : "preserve_disabled");
@@ -5108,6 +5479,50 @@ std::map<juce::String, juce::AudioBuffer<float>> stems;
         planObj->setProperty("mixPeak", mixPeak);
         planObj->setProperty("mixRms", mixRms);
         planObj->setProperty("hasVocals", hasVocals);
+        planObj->setProperty("specialistModelEnabled", request.useSpecialistModel);
+        planObj->setProperty("specialistUsed", aiUsed);
+        planObj->setProperty("specialistSummary", aiUsed ? aiSummary : aiError);
+        planObj->setProperty("specialistRequestMs", aiRequestMs);
+        {
+            auto* sp = new juce::DynamicObject();
+            sp->setProperty("task", "remix_arrangement");
+            sp->setProperty("used", aiUsed);
+            sp->setProperty("error", aiUsed ? juce::String() : aiError);
+            sp->setProperty("anchorsApplied", aiAnchorsApplied);
+            sp->setProperty("requestMs", aiRequestMs);
+            juce::Array<juce::var> sa;
+            for (const auto& s : aiSections)
+            {
+                auto* so = new juce::DynamicObject();
+                so->setProperty("id", s.id);
+                so->setProperty("role", s.role);
+                so->setProperty("startSec", s.startSec);
+                so->setProperty("endSec", s.endSec);
+                so->setProperty("startBar", s.startBar + 1);
+                so->setProperty("endBar", s.endBar);
+                so->setProperty("emotion", s.emotion);
+                so->setProperty("energy", s.energy);
+                so->setProperty("vocalIntensity", s.vocal);
+                so->setProperty("confidence", s.confidence);
+                sa.add(juce::var(so));
+            }
+            sp->setProperty("sections", sa);
+            juce::Array<juce::var> ta;
+            for (const auto& tr : aiTransitions)
+            {
+                auto* to = new juce::DynamicObject();
+                to->setProperty("from", tr.from);
+                to->setProperty("to", tr.to);
+                to->setProperty("type", tr.type);
+                to->setProperty("intensity", tr.intensity);
+                to->setProperty("crossfadeMs", tr.crossfadeMs);
+                to->setProperty("fx", tr.fx);
+                to->setProperty("reason", tr.reason);
+                ta.add(juce::var(to));
+            }
+            sp->setProperty("transitions", ta);
+            planObj->setProperty("specialist", sp);
+        }
         planObj->setProperty("rhythmScore", (double)rhythm.score);
         planObj->setProperty("rhythmBeatCoverage", (double)rhythm.beatCoverage);
         planObj->setProperty("rhythmGridAlignment", (double)rhythm.gridAlignment);
@@ -5200,6 +5615,16 @@ std::map<juce::String, juce::AudioBuffer<float>> stems;
             so->setProperty("drop2DiffLayers", s.drop2DiffLayers);
             so->setProperty("drop2AltLayers", s.drop2AltLayers);
             so->setProperty("startBeats", s.startBeats); so->setProperty("lengthBeats", s.lengthBeats);
+            if ((size_t)(&s - result.sections.data()) < plan.size())
+            {
+                const auto& p = plan[(size_t)(&s - result.sections.data())];
+                so->setProperty("aiEmotion", p.aiEmotion);
+                so->setProperty("aiEnergy", p.aiEnergy);
+                so->setProperty("aiTransition", p.aiTransition);
+                so->setProperty("aiCrossfadeMs", p.aiCrossfadeMs);
+                so->setProperty("aiFx", p.aiFx);
+                so->setProperty("aiReason", p.aiReason);
+            }
             secArr.add(juce::var(so));
         }
         planObj->setProperty("structure", structure.toJson());
@@ -5273,7 +5698,12 @@ std::map<juce::String, juce::AudioBuffer<float>> stems;
                 + " reassigned=" + juce::String(arr.reassignedSections)
                 + " clipSamples=" + juce::String(quality.totalClipSamples)
                 + " boundaryStepMax=" + juce::String(quality.maxBoundaryStepRatio, 1)
-                + " totalBeats=" + juce::String(totalBeats, 1) + " sections=" + juce::String((int)plan.size()));
+                + " totalBeats=" + juce::String(totalBeats, 1) + " sections=" + juce::String((int)plan.size())
+                + " specialistUsed=" + juce::String(aiUsed ? 1 : 0)
+                + " specialistAnchors=" + juce::String(aiAnchorsApplied)
+                + " specialistSections=" + juce::String((int)aiSections.size())
+                + " specialistTransitions=" + juce::String((int)aiTransitions.size())
+                + " specialistMs=" + juce::String(aiRequestMs, 0));
         result.diagnostics = planObj->getProperty("diagnostics").toString();
 
         // 日志正文
@@ -5296,6 +5726,25 @@ std::map<juce::String, juce::AudioBuffer<float>> stems;
                 << "/" << juce::String(arr.totalSourceBars) << " 小节（重复率 " << juce::String(arr.duplicateSourceRatio * 100.0, 0)
                 << "%，多样性得分 " << juce::String(arr.sourceDiversityScore, 1) << "）· 人声切点安全 " << juce::String(arr.vocalCutSafe)
                 << "/" << juce::String(arr.vocalCutChecked) << (arr.reassignmentDetail.isNotEmpty() ? " · 重选源：" + arr.reassignmentDetail : juce::String()) << "\n";
+        logText << "专项模型分析：" << (aiUsed ? aiSummary : (juce::String("未采用（") + (aiError.isNotEmpty() ? aiError : juce::String("未启用")) + "）")) << "\n";
+        if (aiUsed)
+        {
+            juce::String aiSecLine;
+            for (const auto& s : aiSections)
+                aiSecLine << s.role << "[" << juce::String(s.startSec, 0) << "–" << juce::String(s.endSec, 0) << "s"
+                          << (s.emotion.isNotEmpty() ? "·" + s.emotion : juce::String()) << "] ";
+            logText << "专项模型识别段落：" << aiSecLine.trimEnd() << "\n";
+            juce::String aiTrLine;
+            for (size_t pi = 1; pi < plan.size(); ++pi)
+            {
+                const auto& p = plan[pi];
+                if (p.aiTransition.isEmpty()) continue;
+                aiTrLine << plan[pi - 1].type << "→" << p.type << " " << p.aiTransition
+                         << "(" << p.aiCrossfadeMs << "ms" << (p.aiFx.isNotEmpty() ? " · " + p.aiFx : juce::String())
+                         << (p.aiReason.isNotEmpty() ? " · " + p.aiReason : juce::String()) << ")；";
+            }
+            if (aiTrLine.isNotEmpty()) logText << "专项模型转场：" << aiTrLine.trimEnd() << "\n";
+        }
         logText << "节奏感判定：" << juce::String((int)std::llround(rhythm.score * 100.0f)) << "/100（拍点覆盖 "
                 << juce::String((int)std::llround(rhythm.beatCoverage * 100.0f)) << "% / 网格对齐 "
                 << juce::String((int)std::llround(rhythm.gridAlignment * 100.0f)) << "% / 脉冲清晰度 "

@@ -1,9 +1,8 @@
-; 声澜 Studio 2.7.0 Windows 安装脚本（Inno Setup 6.7.4+）
+; 声澜 Studio 3.0.1 Windows 安装脚本（Inno Setup 6.7.4+）
 ; 特性：简体中文界面、完整用户协议、可自定义安装目录、覆盖升级、卸载程序、快捷方式
-; 2.7.0 起同时安装并注册声澜自研 ASIO 驱动（ShengLanAsio.dll）
 
 #define AppName "声澜 Studio"
-#define AppVersion "2.9.0"
+#define AppVersion "3.0.1"
 #define AppPublisher "声澜 Studio"
 #define AppExeName "声澜 Studio.exe"
 #define ProjectRoot "..\build\ShengLanStudio_artefacts\Release"
@@ -16,9 +15,9 @@ AppVersion={#AppVersion}
 AppVerName={#AppName} {#AppVersion}
 AppPublisher={#AppPublisher}
 AppComments=专业音频工作站 · 编曲 / 现场混音 / AI 辅助 / Warp 保音高拉伸
-VersionInfoVersion=2.9.0.0
+VersionInfoVersion=3.0.1.0
 VersionInfoProductName={#AppName}
-VersionInfoProductVersion={#AppVersion}
+VersionInfoProductVersion=3.0.1.0
 VersionInfoDescription={#AppName} 安装程序
 VersionInfoCompany={#AppPublisher}
 VersionInfoCopyright=Copyright (C) 2026 {#AppPublisher}
@@ -40,7 +39,7 @@ UninstallDisplayIcon={app}\{#AppExeName}
 UninstallDisplayName={#AppName} {#AppVersion}
 LicenseFile=用户协议.txt
 OutputDir=..\dist
-OutputBaseFilename=ShengLanStudio-2.9.0-Setup
+OutputBaseFilename=ShengLanStudio-3.0.1-Setup
 Compression=lzma2/max
 SolidCompression=yes
 LZMANumBlockThreads=4
@@ -52,7 +51,7 @@ RestartApplications=no
 Name: "chinesesimplified"; MessagesFile: "ChineseSimplified.isl"
 
 [Tasks]
-Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: checkedonce
+; 桌面快捷方式固定创建，不依赖任务勾选
 
 [Files]
 Source: "{#ProjectRoot}\{#AppExeName}"; DestDir: "{app}"; Flags: ignoreversion
@@ -69,7 +68,7 @@ Source: "{#AsioDriverDll}"; DestDir: "{app}\driver"; DestName: "ShengLanAsio.dll
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExeName}"; IconFilename: "{app}\icon.ico"; WorkingDir: "{app}"
 Name: "{group}\卸载 {#AppName}"; Filename: "{uninstallexe}"
 Name: "{group}\用户协议"; Filename: "{app}\docs\用户协议.txt"
-Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; IconFilename: "{app}\icon.ico"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; IconFilename: "{app}\icon.ico"; WorkingDir: "{app}"
 
 [Run]
 Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(AppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent

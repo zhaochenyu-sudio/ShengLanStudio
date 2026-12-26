@@ -13,6 +13,11 @@ third_party/
 Models/htdemucs_fp16weights.onnx
 Models/whisper/
 Models/whisper_download/
+Models/specialist/*.gguf
+Models/specialist/llama/
+
+# 自动化产物与本地测试/日志
+automation/
 
 # 运行时/缓存/临时文件
 *.log

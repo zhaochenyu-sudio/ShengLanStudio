@@ -159,7 +159,7 @@ namespace sl::ui
         : store(s), project(p)
     {
         setOpaque(true);
-        setSize(640, 560);
+        setSize(640, 596);
 
         bool selectedHasAudio = false;
         for (int i = 0; i < (int) project.tracks.size(); ++i)
@@ -241,6 +241,10 @@ namespace sl::ui
         gpuBtn.setToggleState(false, juce::dontSendNotification);
         gpuBtn.setColour(juce::ToggleButton::textColourId, juce::Colour(0xffe2e4e8));
         addAndMakeVisible(gpuBtn);
+
+        specialistBtn.setToggleState(true, juce::dontSendNotification);
+        specialistBtn.setColour(juce::ToggleButton::textColourId, juce::Colour(0xffe2e4e8));
+        addAndMakeVisible(specialistBtn);
 
         statusLabel.setFont(font(11.5f));
         statusLabel.setColour(juce::Label::textColourId, juce::Colour(0xffc96865));
@@ -331,6 +335,7 @@ namespace sl::ui
         cfg.addDrumLayer = drumLayerBtn.getToggleState();
         cfg.refineWhisper = whisperBtn.getToggleState();
         cfg.useGpu = gpuBtn.getToggleState();
+        cfg.useSpecialistModel = specialistBtn.getToggleState();
 
         if (!store.modelsDir().getChildFile("htdemucs_fp16weights.onnx").existsAsFile())
         {
@@ -365,7 +370,7 @@ namespace sl::ui
         g.drawText(juce::String::fromUTF8("风格预设"), 16, 174, 200, 18, juce::Justification::centredLeft, true);
         g.drawText(juce::String::fromUTF8("手法选项"), 16, 234, 200, 18, juce::Justification::centredLeft, true);
 
-        auto info = juce::Rectangle<int>(16, 404, getWidth() - 32, 62);
+        auto info = juce::Rectangle<int>(16, 432, getWidth() - 32, 70);
         g.setColour(juce::Colour(0xff1e2024));
         g.fillRoundedRectangle(info.toFloat(), 5.0f);
         g.setColour(juce::Colour(0xff343840));
@@ -374,6 +379,7 @@ namespace sl::ui
         g.setFont(font(11.0f));
         g.drawFittedText(juce::String::fromUTF8(
             "工作流程：7 个阻断式状态窗依次自动弹出（仅保留「取消」键），取消会立即终止独立工作进程并清理临时文件，不改动当前工程。\n"
+            "内置专项小模型先在后台理解段落、情绪与转场，再进入 DJ 手法库渲染；模型不可用时自动回退 DSP 规则。\n"
             "日志与编排计划自动保存到 数据目录/remix_logs，可在工具栏「AI 日志」回看。"),
             info.reduced(12, 6), juce::Justification::centredLeft, 3);
     }
@@ -389,9 +395,10 @@ namespace sl::ui
         drumLayerBtn.setBounds(16, 284, w - 32, 24);
         whisperBtn.setBounds(16, 312, w - 32, 24);
         gpuBtn.setBounds(16, 340, w - 32, 24);
-        statusLabel.setBounds(16, 372, w - 32, 24);
-        startBtn.setBounds(16, 504, 210, 38);
-        cancelBtn.setBounds(w - 16 - 110, 504, 110, 38);
+        specialistBtn.setBounds(16, 368, w - 32, 24);
+        statusLabel.setBounds(16, 400, w - 32, 24);
+        startBtn.setBounds(16, 540, 210, 38);
+        cancelBtn.setBounds(w - 16 - 110, 540, 110, 38);
     }
 
     // =========================================================================
@@ -1366,6 +1373,7 @@ namespace sl::ui
                 jobObj->setProperty("addDrumLayer", cfg.addDrumLayer);
                 jobObj->setProperty("refineWhisper", cfg.refineWhisper);
                 jobObj->setProperty("useGpu", cfg.useGpu);
+                jobObj->setProperty("useSpecialistModel", cfg.useSpecialistModel);
                 jobObj->setProperty("useStemCache", true);
                 jobObj->setProperty("cacheDir", store.dataDir().getChildFile("remix_cache").getFullPathName());
                 jobObj->setProperty("outputDir", outputDir.getFullPathName());
@@ -1568,6 +1576,8 @@ namespace sl::ui
             r.durationSec = (double) o->getProperty("durationSec");
             r.trackCount = (int) o->getProperty("trackCount");
             r.clipCount = (int) o->getProperty("clipCount");
+            r.specialistUsed = (bool) o->getProperty("specialistUsed");
+            r.specialistSummary = o->getProperty("specialistSummary").toString();
             r.projectFile = juce::File(o->getProperty("projectFile").toString());
             r.logFile = juce::File(o->getProperty("logFile").toString());
             r.planFile = juce::File(o->getProperty("planFile").toString());

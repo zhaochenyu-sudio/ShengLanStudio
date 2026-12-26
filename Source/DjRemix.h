@@ -32,6 +32,7 @@ namespace sl
         bool addDrumLayer = true;          // 叠加 AI 电子鼓组层
         bool refineWhisper = false;        // 2.9.0-2：可选 Whisper 精修切点（默认关闭，结果按人声缓存）
         bool useGpu = false;               // 2.9.0-3：Demucs 可选 DirectML GPU 加速（失败/无显卡自动回退 CPU）
+        bool useSpecialistModel = true;    // 3.0：使用内置专项大模型分析段落、情绪与转场（失败自动回退规则）
         bool useStemCache = true;          // 2.9.0-3：按音频哈希缓存 Demucs 四轨（默认开启）
         juce::File cacheDir;               // 持久化缓存目录（空则使用用户数据目录/remix_cache）
         juce::File outputDir;              // 空则使用 ProjectStore.projectsDir()
@@ -80,6 +81,8 @@ namespace sl
         float mixLufs = -120.0f;
         float qualityScore = 0.0f;
         juce::String qualityReport;
+        bool specialistUsed = false;
+        juce::String specialistSummary;
         juce::File projectFile;
         juce::File logFile;
         juce::File planFile;
