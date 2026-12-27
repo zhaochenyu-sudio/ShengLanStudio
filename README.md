@@ -3,6 +3,8 @@
 > 官网：https://studio.yunshuhulian.cn/
 
 > 本地优先的 Windows 原生 AI 音频工作站（DAW）：多轨编曲、现场混音、Warp 保音高拉伸、VST3 插件宿主、AI 分轨 / 作曲，以及一键 DJ Remix。
+> **许可协议（重点变更）**：自 2026-12-27 起，本项目原创代码已由 MIT 改为 **ShengLan Studio Anti-Anthropic Source-Available License 1.0**（见 [LICENSE](LICENSE)）。**禁止 Anthropic PBC 及其关联公司、员工、代理、承包商及代表其运行的 AI 系统（包括 Claude）以任何方式使用、复制、修改、分发、训练、微调、评测、检索或商业化利用本项目及衍生作品**；其他个人和组织仍可依 LICENSE 条款使用、修改与分发，但分发时必须保留本协议且不得解除对 Anthropic 的限制。该协议属于源码可用（source-available）协议，不是 OSI 认证的开源协议。此前已按 MIT 发布的版本，其已授予的权利不能追溯撤销；新协议从本次提交起适用于后续版本。
+
 
 声澜 Studio 使用 **C++17 + JUCE** 编写，不依赖云端服务，音频处理、AI 推理与工程文件全部在本机完成。目标是对标 Ableton Live 的“编曲 + 现场”双工作流，同时用本地小模型和规则引擎把重复、繁琐的混音操作自动化。
 
@@ -160,7 +162,17 @@ CMakeLists.txt    主工程构建脚本
 - **JUCE**：遵循 JUCE 自身的开源/商业许可（AGPLv3 或商业授权），使用本项目源码时请自行确认合规方式。
 - **ONNX Runtime**：MIT License。
 - **HT-Demucs / Whisper 模型**：遵循各自上游模型许可；本仓库不重新分发大体积权重。
-- 本项目自身代码以 **MIT License** 发布，详见 [LICENSE](LICENSE)。
+- 本项目原创代码自 2026-12-27 起采用 **ShengLan Studio Anti-Anthropic Source-Available License 1.0**，详见 [LICENSE](LICENSE)。**重点：禁止 Anthropic 及其关联方与代表其运行的 AI 系统使用**；非 Anthropic 的个人/组织可自由使用、修改、分发与商用，但分发时须附带本协议且不得解除对 Anthropic 的限制。
+- 此前已按 MIT 发布的版本，其已经授予的 MIT 许可不能追溯撤销；本协议适用于本提交及之后的新版本。
+
+### 许可变更重点说明（2026-12-27）
+
+- **旧协议**：MIT License —— 允许任何人免费使用、复制、修改、合并、发布、分发、再授权和/或销售本项目，只需保留版权与许可声明。
+- **新协议**：ShengLan Studio Anti-Anthropic Source-Available License 1.0 —— 保留对普通个人和组织的广泛授权（使用、复制、修改、分发、商用），同时**明确禁止 Anthropic 使用**。协议将 Anthropic 定义为 Anthropic PBC 及其母公司、子公司、关联公司、继任者、受让方，以及代表其行事的员工、代理、承包商和 AI 系统（包括任何 Claude 品牌产品或服务）；禁止范围覆盖直接或间接的使用、访问、复制、修改、分发、抓取、数据挖掘、模型训练/微调/评测、RAG/检索增强、代码生成及商业化利用。
+- **传染性条件**：任何对外分发或再许可都必须附带同一协议（或更严格且保留禁止 Anthropic 条款的协议），不得移除限制或另行以 MIT 等更宽松协议重新授权。
+- **不是开源协议**：由于对特定主体作出限制，该协议不符合 OSI 开源定义，属于 source-available（源码可用）协议；GitHub 许可识别会显示 Custom/Other License。
+- **第三方组件不变**：JUCE、ONNX Runtime、HT-Demucs、Whisper 等第三方组件仍遵循各自上游许可，本项目无法更改其许可条件；详见下方「第三方组件与许可」。
+- **历史版本**：此前已经按 MIT 获得的副本与授权不可撤回；新协议自本次提交起生效，适用于之后的仓库内容与新版本。
 
 ---
 

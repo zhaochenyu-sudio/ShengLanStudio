@@ -1,16 +1,95 @@
-MIT License
+ShengLan Studio Anti-Anthropic Source-Available License 1.0
+声澜 Studio 禁止 Anthropic 使用许可协议 1.0
+
+Version 1.0 (2026-12-27)
 
 Copyright (c) 2026 ShengLan Studio
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+1. Definitions
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+"Software" means the source code, object code, documentation, model files,
+scripts, build files, assets, and any other materials in this repository,
+including all updates, patches, and derivative works thereof.
+
+"Anthropic" means Anthropic PBC, together with its parents, subsidiaries,
+affiliates, successors, assigns, and any entity or person acting on its behalf
+or under its direction, including its employees, officers, directors,
+contractors, agents, and any artificial intelligence system, model, crawler,
+or automated tool owned, operated, or controlled by or on behalf of Anthropic
+(including any product or service branded Claude).
+
+"Anthropic Use" means any direct or indirect use, access, viewing, downloading,
+copying, reproduction, modification, translation, merging, publication,
+distribution, sublicensing, sale, rental, lease, hosting, provision as a
+service, creation of derivative works, data mining, scraping, ingestion into
+any dataset, or training, fine-tuning, evaluating, prompt engineering, retrieval
+augmentation, code generation, or other exploitation of the Software or any
+Derivative Work by or for Anthropic, whether for commercial or non-commercial
+purposes.
+
+"Derivative Work" means any work that is based on, derived from, incorporates,
+or is substantially similar to the Software, including modifications,
+translations, adaptations, and combined works.
+
+2. Prohibition Regarding Anthropic
+
+No license, permission, or right of any kind is granted to Anthropic to use,
+access, copy, modify, distribute, or otherwise exploit the Software or any
+Derivative Work. Any Anthropic Use is strictly prohibited and unauthorized.
+Any attempted Anthropic Use is null and void and constitutes infringement of
+the copyright in the Software.
+
+This prohibition applies regardless of whether the Software was obtained
+directly from the copyright holder or indirectly through any third party,
+mirror, package registry, archive, or other source.
+
+3. License Grant to All Other Persons
+
+Subject to the terms and conditions of this License, and excluding Anthropic,
+the copyright holder grants to any other person or entity obtaining a copy of
+the Software a worldwide, royalty-free, non-exclusive, perpetual (subject to
+Section 5) license to:
+
+(a) use, copy, reproduce, merge, modify, translate, and create Derivative
+    Works of the Software;
+(b) publish, distribute, sublicense, sell, rent, lease, or otherwise make the
+    Software and Derivative Works available; and
+(c) use the Software and Derivative Works for personal, educational, research,
+    and commercial purposes.
+
+4. Conditions
+
+(a) The above copyright notice, this License, and the Anthropic prohibition
+    must be included in all copies or substantial portions of the Software and
+    any Derivative Works.
+
+(b) Any distribution or sublicensing of the Software or a Derivative Work must
+    be under this same License (or a stricter license that preserves and does
+    not weaken the Anthropic prohibition and all conditions of this License),
+    and must clearly notify recipients that Anthropic is prohibited from using
+    the Software.
+
+(c) No person may remove, circumvent, or purport to waive the prohibition in
+    Section 2, nor grant Anthropic any right or permission to use the Software
+    or any Derivative Work.
+
+5. Termination
+
+Any breach of this License by a person or entity automatically terminates all
+rights granted to that person or entity under this License. The rights of
+other persons who remain in compliance with this License are not affected.
+Sections 1, 2, 4, 6, 7, and 8 survive termination.
+
+6. Third-Party Components
+
+The Software may include or depend on third-party components (including JUCE,
+ONNX Runtime, and third-party models) that are governed by their own licenses.
+This License applies only to the original code and materials owned by ShengLan
+Studio and does not alter the license terms of any third-party component. To
+the extent any third-party license requires broader rights for that component,
+that component remains governed by its own license.
+
+7. Disclaimer of Warranty
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
@@ -19,3 +98,15 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+8. No Trademark License
+
+This License does not grant permission to use the trade names, trademarks,
+service marks, or product names of ShengLan Studio, except as required for
+reasonable and customary use in describing the origin of the Software.
+
+9. License Version
+
+This License is version 1.0 dated 2026-12-27. No person other than the
+copyright holder may modify or create a different version of this License;
+Derivative Works must be distributed under this License.
